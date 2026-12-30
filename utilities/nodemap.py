@@ -47,10 +47,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.10.2
+Version: 1.11.0
 """
 
-__version__ = '1.10.2'
+__version__ = '1.11.0'
 
 import sys
 import socket
@@ -1128,6 +1128,7 @@ class NodeCrawler:
         """
         self.host = host
         self.port = port if port else self._find_bpq_port()
+        self.own_ssid = None  # This node's CALL-SSID, set by _find_callsign
         self.callsign = self._normalize_callsign(callsign if callsign else self._find_callsign())
         self.max_hops = max_hops
         self.username = username  # None means prompt when needed
@@ -1350,9 +1351,11 @@ class NodeCrawler:
                     with open(path, 'r') as f:
                         for line in f:
                             # Look for NODECALL=WS1EC or similar
-                            match = re.search(r'NODECALL\s*=\s*(\w+)', line, re.IGNORECASE)
+                            match = re.search(r'NODECALL\s*=\s*(\w+)(-\d+)?', line, re.IGNORECASE)
                             if match:
                                 call = match.group(1)
+                                if match.group(2):
+                                    self.own_ssid = (call + match.group(2)).upper()
                                 print("Found node callsign: {}".format(call))
                                 return call
                 except Exception as e:
@@ -2622,7 +2625,11 @@ class NodeCrawler:
         
         try:
             with open(filename, 'r') as f:
-                return json.load(f)
+                data = json.load(f)
+            start = (data.get('crawl_info') or {}).get('start_node') if isinstance(data, dict) else None
+            if start and _base_call(start) != _base_call(self.callsign):
+                self._drop_start_relative(data)
+            return data
         except Exception as e:
             colored_print("Warning: Could not load {}: {}".format(filename, e), Colors.YELLOW)
             return None
@@ -2642,6 +2649,51 @@ class NodeCrawler:
                     return ssid
         return None
 
+    def _reachable_key(self, nodes_data, base):
+        """The record to use for a base call when only one can be used.
+
+        Where two nodes share the call, that is this node itself or the one
+        this node links to.
+        """
+        keys = [k for k in nodes_data if _base_call(k) == base]
+        if len(keys) < 2:
+            return keys[0] if keys else None
+        own_base = _base_call(self.callsign)
+        if base == own_base:
+            return self.own_ssid if self.own_ssid in keys else keys[0]
+        own = nodes_data.get(self._reachable_key(nodes_data, own_base)) or {}
+        linked = (own.get('netrom_ssids') or {}).get(base)
+        return linked if linked in keys else keys[-1]
+
+    def _load_node_ports(self, nodes_data):
+        """Fill node_route_ports and node_route_ports_alt from a saved map.
+
+        C PORT CALL uses the port numbers of the node we are connected to, so
+        every hop needs that node's own map, not this node's.
+        """
+        for base in {_base_call(k) for k in nodes_data}:
+            node = nodes_data[self._reachable_key(nodes_data, base)]
+            ports = {_base_call(call): port for call, port in (node.get('heard_on_ports') or [])
+                     if port is not None}
+            if ports:
+                self.node_route_ports[base] = ports
+
+            # Alternate ports from direct_routes[...]['ports'] (nodemap.py
+            # >= 1.9.3), RF first, so a failed connect can retry a known port.
+            port_types = {p.get('number'): p.get('port_type', 'rf')
+                          for p in node.get('ports', []) if isinstance(p, dict)}
+            alt_ports = {}
+            for neighbor, route in (node.get('direct_routes') or {}).items():
+                if not isinstance(route, dict):
+                    continue
+                port_list = [e.get('port') for e in (route.get('ports') or [])
+                             if e.get('port') is not None]
+                if port_list:
+                    port_list.sort(key=lambda p: 0 if port_types.get(p, 'rf') == 'rf' else 1)
+                    alt_ports[neighbor] = port_list
+            if alt_ports:
+                self.node_route_ports_alt[base] = alt_ports
+
     def _hop_record(self, nodes_data, base, previous):
         """The record for `base` as seen from the hop before it.
 
@@ -2649,8 +2701,11 @@ class NodeCrawler:
         WS1EC's WD1O is WD1O-14, which has none of WD1O-15's neighbors.
         """
         if base in self._shared_calls(nodes_data):
-            return nodes_data.get((previous.get('netrom_ssids') or {}).get(base)) or {}
-        return nodes_data.get(base) or nodes_data.get(self.netrom_ssid_map.get(base)) or {}
+            linked = (previous.get('netrom_ssids') or {}).get(base)
+            if base == _base_call(self.callsign):
+                linked = self.own_ssid
+            return nodes_data.get(linked) or {}
+        return nodes_data.get(self._reachable_key(nodes_data, base)) or {}
 
     def _build_link_graph(self, nodes_data):
         """Build a weighted adjacency map of the network, keyed by base call.
@@ -2664,14 +2719,9 @@ class NodeCrawler:
         """
         graph = {}
         shared = self._shared_calls(nodes_data)
-        local_ssids = {}
-        for callsign, node in nodes_data.items():
-            if _base_call(callsign) == _base_call(self.callsign):
-                local_ssids.update(node.get('netrom_ssids') or {})
         for callsign, node in nodes_data.items():
             source = _base_call(callsign)
-            # Two nodes on one call: use the one the local node links to.
-            if source in shared and local_ssids.get(source, callsign) != callsign:
+            if source in shared and callsign != self._reachable_key(nodes_data, source):
                 continue
             edges = graph.setdefault(source, {})
 
@@ -2925,11 +2975,7 @@ class NodeCrawler:
         local_node_data = None
         
         # Find local node's data (may be stored with or without SSID)
-        for node_key, node_data in nodes_data.items():
-            node_base = node_key.split('-')[0] if '-' in node_key else node_key
-            if node_base == local_base:
-                local_node_data = node_data
-                break
+        local_node_data = nodes_data.get(self._reachable_key(nodes_data, local_base))
         
         if local_node_data:
             # Restore route_ports from LOCAL node's heard_on_ports only
@@ -2945,41 +2991,7 @@ class NodeCrawler:
                     # Use port 1 as fallback if no MHEARD data available
                     self.route_ports[neighbor] = 1
         
-        # Build per-node port map from ALL nodes (for multi-hop direct port connections)
-        for node_key, node_data in nodes_data.items():
-            node_b = node_key.split('-')[0] if '-' in node_key else node_key
-            hp = node_data.get('heard_on_ports', [])
-            if hp:
-                ports = {}
-                for call, port in hp:
-                    if port is not None:
-                        cb = call.split('-')[0] if '-' in call else call
-                        ports[cb] = port
-                if ports:
-                    self.node_route_ports[node_b] = ports
-
-        # Restore each node's alternate-port lists from a prior crawl's
-        # direct_routes[...]['ports'] (nodemap.py >= 1.9.3), RF ordered
-        # using that same node's own 'ports' config, so a resumed crawl
-        # gets retry benefit for nodes it doesn't re-visit this session too.
-        for node_key, node_data in nodes_data.items():
-            node_b = node_key.split('-')[0] if '-' in node_key else node_key
-            direct_routes = node_data.get('direct_routes') or {}
-            if not direct_routes:
-                continue
-            port_type_by_num = {p.get('number'): p.get('port_type', 'rf')
-                                 for p in node_data.get('ports', []) if isinstance(p, dict)}
-            alt_ports = {}
-            for neighbor, route_info in direct_routes.items():
-                if not isinstance(route_info, dict):
-                    continue
-                port_list = [e.get('port') for e in (route_info.get('ports') or [])
-                             if e.get('port') is not None]
-                if port_list:
-                    port_list.sort(key=lambda p: 0 if port_type_by_num.get(p, 'rf') == 'rf' else 1)
-                    alt_ports[neighbor] = port_list
-            if alt_ports:
-                self.node_route_ports_alt[node_b] = alt_ports
+        self._load_node_ports(nodes_data)
 
         # Restore CLI-forced SSIDs (these override anything from JSON)
         for base_call, forced_ssid in self.cli_forced_ssids.items():
@@ -5178,11 +5190,7 @@ class NodeCrawler:
                     local_base = self.callsign.split('-')[0] if '-' in self.callsign else self.callsign
                     local_node_data = None
                     
-                    for node_key, node_info in nodes_data.items():
-                        node_base = node_key.split('-')[0] if '-' in node_key else node_key
-                        if node_base == local_base:
-                            local_node_data = node_info
-                            break
+                    local_node_data = nodes_data.get(self._reachable_key(nodes_data, local_base))
                     
                     if local_node_data:
                         heard_on_ports = local_node_data.get('heard_on_ports', [])
@@ -5196,39 +5204,7 @@ class NodeCrawler:
                             if neighbor not in self.route_ports and quality > 0:
                                 self.route_ports[neighbor] = 1
                     
-                    # Build per-node port map from ALL nodes (for multi-hop direct port connections)
-                    for node_key, node_info in nodes_data.items():
-                        node_b = node_key.split('-')[0] if '-' in node_key else node_key
-                        hp = node_info.get('heard_on_ports', [])
-                        if hp:
-                            ports = {}
-                            for call, port in hp:
-                                if port is not None:
-                                    cb = call.split('-')[0] if '-' in call else call
-                                    ports[cb] = port
-                            if ports:
-                                self.node_route_ports[node_b] = ports
-
-                    # Restore each node's alternate-port lists too - see the
-                    # matching block in the --resume startup path above.
-                    for node_key, node_info in nodes_data.items():
-                        node_b = node_key.split('-')[0] if '-' in node_key else node_key
-                        direct_routes = node_info.get('direct_routes') or {}
-                        if not direct_routes:
-                            continue
-                        port_type_by_num = {p.get('number'): p.get('port_type', 'rf')
-                                             for p in node_info.get('ports', []) if isinstance(p, dict)}
-                        alt_ports = {}
-                        for neighbor, route_info in direct_routes.items():
-                            if not isinstance(route_info, dict):
-                                continue
-                            port_list = [e.get('port') for e in (route_info.get('ports') or [])
-                                         if e.get('port') is not None]
-                            if port_list:
-                                port_list.sort(key=lambda p: 0 if port_type_by_num.get(p, 'rf') == 'rf' else 1)
-                                alt_ports[neighbor] = port_list
-                        if alt_ports:
-                            self.node_route_ports_alt[node_b] = alt_ports
+                    self._load_node_ports(nodes_data)
 
                     if self.route_ports:
                         if self.verbose:
@@ -5767,6 +5743,8 @@ class NodeCrawler:
                     # bug a second time in a second place.
                     self._resolve_ssid_consensus(nodes_data)
 
+                    self._load_node_ports(nodes_data)
+
                     # Store route ports (which port neighbors are heard on)
                     for node_call, node_info in nodes_data.items():
                         for neighbor_call, port_num in node_info.get('heard_on_ports', []):
@@ -6245,7 +6223,7 @@ class NodeCrawler:
             # A link is written only from its 'from' node's own ROUTES, so only
             # re-crawling that node replaces it. Re-crawling the 'to' end says
             # nothing about what 'from' reports.
-            if 'connections' in existing:
+            if existing and 'connections' in existing:
                 old_connections = existing.get('connections', [])
         old_keys = {}
         for key in nodes_data:
@@ -6556,99 +6534,191 @@ class NodeCrawler:
         
         print("Exported to {}".format(filename))
     
-    def merge_external_data(self, filename):
-        """Merge data from another nodemap.json file.
-        
-        Args:
-            filename: Path to external nodemap.json file
-            
-        Returns:
-            Number of nodes merged, or -1 on error
+    # Where a node sits relative to whoever crawled it, so meaningless in a
+    # map whose crawls start somewhere else.
+    _START_RELATIVE_FIELDS = ('hop_distance', 'successful_path', 'path')
+    _DATE_FIELDS = ('first_seen', 'last_seen', 'last_crawled', 'timestamp')
+
+    def _drop_start_relative(self, data):
+        """Remove paths and hop counts measured from some other node."""
+        data.pop('path_history', None)
+        for node in (data.get('nodes') or {}).values():
+            for field in self._START_RELATIVE_FIELDS:
+                node.pop(field, None)
+
+    def _shift_dates(self, record, minutes):
+        """Copy a record with its local timestamps moved to our time zone."""
+        record = dict(record)
+        for field in self._DATE_FIELDS:
+            stamp = self._parse_stamp(record.get(field))
+            if minutes and stamp is not None:
+                record[field] = time.strftime(
+                    '%Y-%m-%d %H:%M:%S', time.localtime(stamp + minutes * 60))
+        return record
+
+    def _matching_key(self, nodes, key, record):
+        """The key in `nodes` for the same station as `record`, or None."""
+        if key in nodes and not self._is_other_station(record, nodes[key], key):
+            return key
+        same = [k for k in nodes if _base_call(k) == _base_call(key)
+                and not self._is_other_station(record, nodes[k], k)
+                and not self._is_other_station(nodes[k], record, key)]
+        own = [k for k in same if k == record.get('banner_ssid')]
+        return (own or same or [None])[0]
+
+    def _merge_maps(self, ours, theirs):
+        """Combine two exports, each made from any node in the network.
+
+        For each station the record from the most recent successful crawl wins,
+        along with the links that crawl reported. The other record only fills
+        in what the winner lacks. Merging the same file again changes nothing.
         """
-        try:
-            external_data = self._load_existing_data(filename)
-            if not external_data or 'nodes' not in external_data:
+        offsets = [(m.get('crawl_info') or {}).get('utc_offset_minutes') for m in (ours, theirs)]
+        shift = offsets[0] - offsets[1] if None not in offsets else 0
+        nodes = {k: dict(v) for k, v in (ours.get('nodes') or {}).items()}
+        renamed = {k: k for k in nodes}      # our key -> merged key
+        their_key = {}                       # their key -> merged key
+        theirs_won = set()
+        added = 0
+
+        for key, record in (theirs.get('nodes') or {}).items():
+            record = self._shift_dates(record, shift)
+            match = self._matching_key(nodes, key, record)
+            if match is None:
+                target = key if key not in nodes else (record.get('banner_ssid') or key)
+                for field in self._START_RELATIVE_FIELDS:
+                    record.pop(field, None)
+                nodes[target] = record
+                their_key[key] = target
+                theirs_won.add(target)
+                added += 1
+                continue
+
+            current = nodes[match]
+            newer = (record.get('last_crawled') or '') > (current.get('last_crawled') or '')
+            winner, other = (record, current) if newer else (current, record)
+            merged = self._merge_node_record(match, winner, other)
+            for field in self._HISTORY_FIELDS:
+                if winner.get(field) is not None:
+                    merged[field] = winner[field]
+            seen = [r.get('first_seen') for r in (winner, other) if r.get('first_seen')]
+            if seen:
+                merged['first_seen'] = min(seen)
+            seen = [r.get('last_seen') for r in (winner, other) if r.get('last_seen')]
+            if seen:
+                merged['last_seen'] = max(seen)
+            for field in self._START_RELATIVE_FIELDS:
+                merged.pop(field, None)
+                if field in current:
+                    merged[field] = current[field]
+
+            # Prefer the name that carries an SSID
+            target = key if '-' in key and '-' not in match and key not in nodes else match
+            if target != match:
+                del nodes[match]
+                renamed = {k: target if v == match else v for k, v in renamed.items()}
+            nodes[target] = merged
+            their_key[key] = target
+            if newer:
+                theirs_won.add(target)
+
+        # A link comes from its 'from' node's own ROUTES, so it is taken from
+        # whichever file has that node's winning record.
+        shared = self._shared_calls(nodes)
+        links = {}
+        for data, keys, wins in ((ours, renamed, lambda k: k not in theirs_won),
+                                 (theirs, their_key, lambda k: k in theirs_won)):
+            for conn in data.get('connections') or []:
+                base = _base_call(conn.get('from'))
+                same = [k for k in keys if _base_call(k) == base]
+                source = keys.get(conn.get('from')) or (keys[same[0]] if len(same) == 1 else None)
+                if source is not None and not wins(source):
+                    continue
+                conn = dict(conn)
+                if base in shared and source:
+                    conn['from'] = source
+                links.setdefault((conn['from'] if base in shared else base, _base_call(conn.get('to'))), conn)
+
+        history = {k: dict(v) for k, v in (ours.get('connection_history') or {}).items()}
+        for pair, seen in (theirs.get('connection_history') or {}).items():
+            seen = self._shift_dates(seen, shift)
+            mine = history.setdefault(pair, seen)
+            mine['first_seen'] = min(mine.get('first_seen') or '~', seen.get('first_seen') or '~')
+            mine['last_seen'] = max(mine.get('last_seen') or '', seen.get('last_seen') or '')
+            mine['observed_count'] = max(mine.get('observed_count', 1), seen.get('observed_count', 1))
+
+        intermittent = {k: list(v) for k, v in (ours.get('intermittent_links') or {}).items()}
+        for pair, attempts in (theirs.get('intermittent_links') or {}).items():
+            known = intermittent.setdefault(pair, [])
+            known.extend(a for a in attempts if a not in known)
+
+        crawled = {renamed.get(k, k) for k in (ours.get('crawl_info') or {}).get('nodes_crawled_this_run') or []}
+        for key in (theirs.get('crawl_info') or {}).get('nodes_crawled_this_run') or []:
+            crawled.add(their_key.get(key, key))
+
+        for key, node in nodes.items():
+            age = self._days_since(node.get('last_seen'))
+            if age is not None:
+                node['days_since_seen'] = round(age, 2)
+                if node.get('status') in ('online', 'recent', 'stale') and (
+                        age > self.STALE_AFTER_DAYS or key not in crawled):
+                    node['status'] = 'stale' if age > self.STALE_AFTER_DAYS else 'recent'
+
+        merged = dict(ours)
+        merged['nodes'] = nodes
+        self.connection_history = history
+        self.connections = []
+        merged['connections'] = self._annotate_connections(list(links.values()), nodes)
+        merged['connection_history'] = self.connection_history
+        merged['intermittent_links'] = intermittent
+        merged['suspect_callsigns'] = {
+            k: v for k, v in (ours.get('suspect_callsigns') or {}).items()
+            if not any(_base_call(n) == _base_call(k) and nodes[n].get('last_crawled') for n in nodes)}
+        info = dict(ours.get('crawl_info') or {})
+        their_info = theirs.get('crawl_info') or {}
+        counts = {}
+        for node in nodes.values():
+            counts[node.get('status', 'unknown')] = counts.get(node.get('status', 'unknown'), 0) + 1
+        source = {'start_node': their_info.get('start_node'), 'timestamp': their_info.get('timestamp')}
+        sources = [m for m in info.get('merged_from', []) if m != source] + [source]
+        info.update({
+            'mode': 'merge', 'total_nodes': len(nodes),
+            'total_connections': len(merged['connections']),
+            'nodes_crawled_this_run': sorted(k for k in crawled if k in nodes),
+            'status_counts': counts, 'merged_from': sources,
+        })
+        merged['crawl_info'] = info
+        return merged, added
+
+    def merge_files(self, filenames, output='nodemap.json', keep_existing=True):
+        """Merge other nodes' nodemap.json files into ours.
+
+        Returns the number of files merged.
+        """
+        result = self._load_existing_data(output) if keep_existing else None
+        done = 0
+        for filename in filenames:
+            data = self._load_existing_data(filename)
+            if not data or 'nodes' not in data:
                 colored_print("Error: Invalid or missing nodemap data in {}".format(filename), Colors.RED)
-                return -1
-            
-            external_nodes = external_data['nodes']
-            merged_count = 0
-            new_count = 0
-            
-            for callsign, node_data in external_nodes.items():
-                if callsign in self.nodes:
-                    # Node exists, merge data intelligently
-                    existing = self.nodes[callsign]
-                    
-                    # Keep most recent timestamp for same data
-                    # Merge neighbor lists (union)
-                    existing_neighbors = set(existing.get('neighbors', []))
-                    external_neighbors = set(node_data.get('neighbors', []))
-                    merged_neighbors = list(existing_neighbors | external_neighbors)
-                    
-                    # Merge intermittent_neighbors
-                    existing_intermittent = set(existing.get('intermittent_neighbors', []))
-                    external_intermittent = set(node_data.get('intermittent_neighbors', []))
-                    merged_intermittent = list(existing_intermittent | external_intermittent)
-                    
-                    # Use external data if it has more recent info or more details
-                    external_timestamp = external_data.get('crawl_info', {}).get('timestamp', '')
-                    
-                    # Update with merged data
-                    self.nodes[callsign]['neighbors'] = merged_neighbors
-                    self.nodes[callsign]['intermittent_neighbors'] = merged_intermittent
-                    
-                    # Merge other fields if external has more info
-                    if len(node_data.get('applications', [])) > len(existing.get('applications', [])):
-                        self.nodes[callsign]['applications'] = node_data['applications']
-                    
-                    if node_data.get('location', {}).get('grid') and not existing.get('location', {}).get('grid'):
-                        self.nodes[callsign]['location'] = node_data['location']
-                    
-                    merged_count += 1
-                else:
-                    # New node, add it
-                    self.nodes[callsign] = node_data
-                    new_count += 1
-            
-            # Merge connections
-            if 'connections' in external_data:
-                external_connections = external_data['connections']
-                
-                # Create set of existing connections for deduplication
-                existing_conn_keys = set()
-                for conn in self.connections:
-                    key = (conn['from'], conn['to'])
-                    existing_conn_keys.add(key)
-                
-                # Add new connections
-                for conn in external_connections:
-                    key = (conn['from'], conn['to'])
-                    if key not in existing_conn_keys:
-                        self.connections.append(conn)
-            
-            # Merge intermittent_links
-            if 'intermittent_links' in external_data:
-                external_intermittent = external_data['intermittent_links']
-                for link_key, attempts in external_intermittent.items():
-                    # Convert back to tuple key format
-                    if '>' in link_key:
-                        from_call, to_call = link_key.split('>', 1)
-                        tuple_key = (from_call, to_call)
-                        
-                        if tuple_key in self.intermittent_links:
-                            # Merge attempt lists
-                            self.intermittent_links[tuple_key].extend(attempts)
-                        else:
-                            self.intermittent_links[tuple_key] = attempts
-            
-            print("Merged {} nodes from {} ({} new, {} updated)".format(
-                len(external_nodes), filename, new_count, merged_count))
-            return len(external_nodes)
-            
-        except Exception as e:
-            colored_print("Error merging {}: {}".format(filename, e), Colors.RED)
-            return -1
+                continue
+            if not result or 'nodes' not in result:
+                result, added = data, len(data['nodes'])
+            else:
+                result, added = self._merge_maps(result, data)
+            done += 1
+            print("Merged {} (crawled from {}): {} nodes, {} new".format(
+                filename, (data.get('crawl_info') or {}).get('start_node') or 'unknown',
+                len(data['nodes']), added))
+        if done:
+            with open(output + '.tmp', 'w') as f:
+                json.dump(result, f, indent=2)
+            os.replace(output + '.tmp', output)
+            self.nodes = result['nodes']
+            self.connections = result.get('connections', [])
+            print("{}: {} nodes, {} connections".format(
+                output, len(self.nodes), len(self.connections)))
+        return done
 
 
 def prompt_for_missing_grids(crawler, filename='nodemap.json'):
@@ -7417,8 +7487,10 @@ def main():
         print("              Resume from unexplored nodes. Auto-finds nodemap_partial*.json")
         print("              if nodemap.json missing. Optionally specify FILE to resume from.")
         print("")
-        print("       -m, --merge FILE")
-        print("              Merge another nodemap.json into current data. Supports wildcards.")
+        print("       -m, --merge FILE...")
+        print("              Merge maps crawled from other nodes into nodemap.json. Supports")
+        print("              wildcards. The newest crawl of each node wins. Does not crawl")
+        print("              unless MAX_HOPS, -c or -r is given too.")
         print("")
         print("       -M, --mode MODE")
         print("              Crawl mode: update (default), reaudit, new-only.")
@@ -8086,31 +8158,37 @@ def main():
             else:
                 i += 1
         elif (arg == '--merge' or arg == '-m') and i + 1 < len(sys.argv):
-            pattern = sys.argv[i + 1]
-            # Handle wildcard patterns like *.json
-            if '*' in pattern or '?' in pattern:
-                matched_files = glob.glob(pattern)
-                if matched_files:
-                    # Filter out the default output file to avoid self-merge
-                    filtered_files = [f for f in matched_files if f != 'nodemap.json']
-                    if len(filtered_files) != len(matched_files):
-                        excluded = [f for f in matched_files if f == 'nodemap.json']
-                        print("Wildcard '{}' matched {} files, excluding output file: {}".format(
-                            pattern, len(matched_files), ', '.join(excluded)))
-                    merge_files.extend(filtered_files)
-                    if filtered_files:
-                        print("Wildcard '{}' matched {} files: {}".format(pattern, len(filtered_files), ', '.join(filtered_files)))
+            # The shell expands "maps/*.json" itself, so take every file named
+            i += 1
+            patterns = [sys.argv[i]]
+            while i + 1 < len(sys.argv) and sys.argv[i + 1].lower().endswith('.json'):
+                i += 1
+                patterns.append(sys.argv[i])
+            i += 1
+            for pattern in patterns:
+                # Handle wildcard patterns like *.json
+                if '*' in pattern or '?' in pattern:
+                    matched_files = glob.glob(pattern)
+                    if matched_files:
+                        # Filter out the default output file to avoid self-merge
+                        filtered_files = [f for f in matched_files if f != 'nodemap.json']
+                        if len(filtered_files) != len(matched_files):
+                            excluded = [f for f in matched_files if f == 'nodemap.json']
+                            print("Wildcard '{}' matched {} files, excluding output file: {}".format(
+                                pattern, len(matched_files), ', '.join(excluded)))
+                        merge_files.extend(filtered_files)
+                        if filtered_files:
+                            print("Wildcard '{}' matched {} files: {}".format(pattern, len(filtered_files), ', '.join(filtered_files)))
+                        else:
+                            colored_print("Warning: Wildcard pattern '{}' matched no usable files (output file excluded)".format(pattern), Colors.YELLOW)
                     else:
-                        colored_print("Warning: Wildcard pattern '{}' matched no usable files (output file excluded)".format(pattern), Colors.YELLOW)
+                        colored_print("Warning: Wildcard pattern '{}' matched no files".format(pattern), Colors.YELLOW)
                 else:
-                    colored_print("Warning: Wildcard pattern '{}' matched no files".format(pattern), Colors.YELLOW)
-            else:
-                # For explicit filenames, also check if it's the output file
-                if pattern != 'nodemap.json':
-                    merge_files.append(pattern)
-                else:
-                    colored_print("Warning: Skipping '{}' - cannot merge output file into itself".format(pattern), Colors.YELLOW)
-            i += 2
+                    # For explicit filenames, also check if it's the output file
+                    if pattern != 'nodemap.json':
+                        merge_files.append(pattern)
+                    else:
+                        colored_print("Warning: Skipping '{}' - cannot merge output file into itself".format(pattern), Colors.YELLOW)
         elif (arg == '--callsign' or arg == '-c') and i + 1 < len(sys.argv):
             forced_ssid = sys.argv[i + 1].upper()
             # Validate format: CALL-SSID
@@ -8200,40 +8278,13 @@ def main():
         print("Logging: {}".format(", ".join(log_status)))
     
     # Handle merge-only mode (no crawling, just merge files)
-    if merge_files and not resume and not start_node and max_hops == 10:
+    # -m on its own only merges. Give MAX_HOPS, -c or -r as well to crawl first.
+    if merge_files and not resume and not start_node and not max_hops_explicit and not forced_ssids and not forced_ssid:
         print("Merge mode: Combining data from {} file(s)".format(len(merge_files)))
-        
-        # Load existing data if available
-        if merge_mode:
-            existing = crawler._load_existing_data('nodemap.json')
-            if existing and 'nodes' in existing:
-                crawler.nodes = existing['nodes']
-                crawler.connections = existing.get('connections', [])
-                # Reload intermittent_links from serialized format
-                intermittent_serialized = existing.get('intermittent_links', {})
-                for key_str, attempts in intermittent_serialized.items():
-                    if '>' in key_str:
-                        from_call, to_call = key_str.split('>', 1)
-                        crawler.intermittent_links[(from_call, to_call)] = attempts
-                print("Loaded {} existing nodes".format(len(crawler.nodes)))
-        
-        # Merge each file
-        total_merged = 0
-        for merge_file in merge_files:
-            result = crawler.merge_external_data(merge_file)
-            if result > 0:
-                total_merged += result
-        
-        if total_merged > 0:
-            # Export merged results
-            crawler.export_json(merge=merge_mode)
+        if crawler.merge_files(merge_files, keep_existing=merge_mode):
             crawler.export_csv()
-            print("\nMerge complete! Combined data from {} files.".format(len(merge_files)))
-            print("Total nodes: {}".format(len(crawler.nodes)))
-            print("Total connections: {}".format(len(crawler.connections)))
         else:
             print("No data was merged.")
-        
         return
     
     # Only require local callsign if no start_node provided and not in resume mode
@@ -8307,16 +8358,9 @@ def main():
         
         # Merge additional files if specified
         if merge_files:
-            print("\\nMerging additional data files...")
-            for merge_file in merge_files:
-                result = crawler.merge_external_data(merge_file)
-                if result > 0:
-                    colored_print("Successfully merged {} nodes from {}".format(result, merge_file), Colors.GREEN)
-            
-            # Re-export with merged data
-            crawler.export_json(merge=merge_mode)
-            crawler.export_csv()
-            print("Final merged data exported.")
+            print("\nMerging additional data files...")
+            if crawler.merge_files(merge_files):
+                crawler.export_csv()
         
         print("\nNetwork map complete!")
         print("Nodes discovered: {}".format(len(crawler.nodes)))

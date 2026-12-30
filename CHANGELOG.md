@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
-- **utilities/nodemap.py 1.10.2**: a crawl only counts as successful once the
+- **utilities/nodemap.py 1.11.0**: a crawl only counts as successful once the
   node has answered.
   - A link that drops mid-crawl, or a node that connects and says nothing, is
     now a failed crawl. It used to be saved as a complete one that found no
@@ -29,6 +29,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     needed for that, so it always reported "all routes blocked".
   - `nodes_crawled_this_run` lists each node with its SSID, and
     `utc_offset_minutes` is new, so MEPN can date a crawl correctly.
+  - `--merge` combines maps crawled from different nodes. The newest crawl of
+    each node wins, with the links it reported. It used to let the added file
+    overwrite newer data, keep dead neighbors, start a crawl when given on its
+    own, and read only the first of several files.
+  - Running from a node that shares its call sign with another (WD1O-14) uses
+    its own record. Paths and hop counts saved by another node are ignored.
+  - The first crawl on a node with no `nodemap.json` saves its results. It used
+    to crash at the end and lose them.
+  - `-c` uses each hop's own port numbers instead of a guess.
   - Tests: `python3 -m unittest discover -s utilities/tests`. No node needed.
 - **apps/antenna.py 1.9**: the Moxon calculator gave wrong dimensions (for
   example a 105 inch tip gap on 20m) from made-up percentage-of-wavelength

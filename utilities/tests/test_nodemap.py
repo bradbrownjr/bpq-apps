@@ -238,6 +238,12 @@ class ExportTest(NodemapTest):
         self.assertEqual(links[('KS1R-15', 'AB1KI')]['quality'], 150)
         self.assertFalse(any(c['asymmetric'] for c in links.values()))
 
+    def test_first_ever_crawl_is_saved(self):
+        self.crawler.nodes = {'WS1EC': {'ports': [{'number': 1}]}}
+        self.quiet(self.crawler.export_json, 'nodemap.json', merge=True)
+        with open('nodemap.json') as f:
+            self.assertEqual(list(json.load(f)['nodes']), ['WS1EC'])
+
     def test_full_crawl_clears_partial(self):
         data = self.export({'nodes': {'VE1BO': {'partial': True, 'ports': []}}},
                            {'VE1BO': {'ports': [{'number': 1}], 'partial': False}}, (), ['VE1BO'])
@@ -316,6 +322,112 @@ class ExportTest(NodemapTest):
             {'nodes': {'W1DTX-4': {'alias': 'DTX'}}},
             {'W1DTX-7': {'alias': 'DTX', 'banner_ssid': 'W1DTX-7'}}, (), ['W1DTX-7'])
         self.assertEqual(list(data['nodes']), ['W1DTX-4'])
+
+
+def node_map(start, nodes, links=(), crawled=(), offset=-300, **extra):
+    return dict({'nodes': nodes, 'connections': [{'from': a, 'to': b, 'quality': 200} for a, b in links],
+                 'crawl_info': {'start_node': start, 'nodes_crawled_this_run': list(crawled),
+                                'utc_offset_minutes': offset}}, **extra)
+
+
+class MergeTest(NodemapTest):
+    """Maps crawled from different nodes, combined into one."""
+
+    def merge(self, *maps):
+        names = []
+        for i, data in enumerate(maps):
+            names.append('map{}.json'.format(i))
+            with open(names[-1], 'w') as f:
+                json.dump(data, f)
+        os.replace(names[0], 'nodemap.json')
+        self.assertEqual(self.quiet(self.new_crawler().merge_files, names[1:]), len(names) - 1)
+        with open('nodemap.json') as f:
+            return json.load(f)
+
+    def links(self, data):
+        return sorted((c['from'], c['to']) for c in data['connections'])
+
+    OLD = {'alias': 'BURG', 'last_crawled': '2026-08-21 10:00:00', 'last_seen': '2026-08-21 10:00:00',
+           'neighbors': ['KC1JMH'], 'gridsquare': 'FN53CT', 'hop_distance': 2, 'successful_path': ['KC1JMH']}
+    NEW = {'alias': 'BURG', 'last_crawled': '2026-12-30 10:00:00', 'last_seen': '2026-12-30 10:00:00',
+           'neighbors': ['WD1O'], 'gridsquare': None, 'hop_distance': 1, 'successful_path': []}
+
+    def test_newest_crawl_wins_whichever_file_it_is_in(self):
+        old = node_map('WS1EC', {'KS1R-15': dict(self.OLD)}, [('KS1R', 'KC1JMH')])
+        new = node_map('WD1O', {'KS1R-15': dict(self.NEW)}, [('KS1R', 'WD1O')])
+        for maps in ((old, new), (new, old)):
+            data = self.merge(*maps)
+            node = data['nodes']['KS1R-15']
+            self.assertEqual(node['neighbors'], ['WD1O'])          # the dead neighbor is gone
+            self.assertEqual(node['last_crawled'], '2026-12-30 10:00:00')
+            self.assertEqual(node['gridsquare'], 'FN53CT')         # a gap is still filled
+            self.assertEqual(self.links(data), [('KS1R', 'WD1O')])
+        self.assertEqual(self.merge(old, new)['nodes']['KS1R-15']['hop_distance'], 2)  # ours, not theirs
+
+    def test_merge_option_takes_several_files_and_does_not_crawl(self):
+        for name in ('a.json', 'b.json'):
+            with open(name, 'w') as f:
+                json.dump(node_map('WS1EC', {name[0].upper() + '1AA-1': {}}), f)
+        argv, sys.argv = sys.argv, ['nodemap.py', '-m', 'a.json', 'b.json']
+        crawl = nodemap.NodeCrawler.crawl_network
+        nodemap.NodeCrawler.crawl_network = lambda *a, **k: self.fail('started a crawl')
+        try:
+            self.quiet(nodemap.main)
+        finally:
+            sys.argv, nodemap.NodeCrawler.crawl_network = argv, crawl
+        with open('nodemap.json') as f:
+            self.assertEqual(sorted(json.load(f)['nodes']), ['A1AA-1', 'B1AA-1'])
+
+    def test_each_file_adds_its_part_of_the_network(self):
+        south = node_map('WS1EC', {'WS1EC': {'last_crawled': '2026-12-30 10:00:00'}}, [('WS1EC', 'WD1O')], ['WS1EC'])
+        north = node_map('AB1KI', {'AB1KI-15': dict(self.NEW), 'K1WJY-10': {}}, [('AB1KI', 'K1WJY')], ['AB1KI-15'])
+        data = self.merge(south, north)
+        self.assertEqual(sorted(data['nodes']), ['AB1KI-15', 'K1WJY-10', 'WS1EC'])
+        self.assertEqual(self.links(data), [('AB1KI', 'K1WJY'), ('WS1EC', 'WD1O')])
+        self.assertEqual(data['crawl_info']['nodes_crawled_this_run'], ['AB1KI-15', 'WS1EC'])
+        self.assertNotIn('hop_distance', data['nodes']['AB1KI-15'])
+        self.assertEqual(data, self.merge(data, north))            # again changes nothing
+
+    def test_shared_call_signs_stay_apart(self):
+        ours = node_map('WS1EC', {'WD1O-14': {'alias': 'CMBWBK', 'banner_ssid': 'WD1O-14'}}, [('WD1O', 'WS1EC')])
+        theirs = node_map('K1NYY', {'WD1O': {'alias': 'KNXSTG', 'banner_ssid': 'WD1O-15'}}, [('WD1O', 'K1NYY')])
+        data = self.merge(ours, theirs)
+        self.assertEqual(sorted((k if '-' in k else v['banner_ssid'], v['alias']) for k, v in data['nodes'].items()),
+                         [('WD1O-14', 'CMBWBK'), ('WD1O-15', 'KNXSTG')])
+        self.assertEqual(sorted(t for _, t in self.links(data)), ['K1NYY', 'WS1EC'])
+        self.assertEqual(len({f for f, _ in self.links(data)}), 2)
+
+    def test_times_from_a_node_set_to_utc(self):
+        # 13:00 UTC is 08:00 Eastern, so ours at 10:00 is the newer one
+        ours = node_map('WS1EC', {'KS1R-15': dict(self.NEW, alias='OURS')})
+        theirs = node_map('AB1KI', {'KS1R-15': dict(self.NEW, alias='THEIRS', last_crawled='2026-12-30 13:00:00')},
+                          offset=0)
+        self.assertEqual(self.merge(ours, theirs)['nodes']['KS1R-15']['alias'], 'OURS')
+
+    def test_another_nodes_map_does_not_supply_our_paths(self):
+        with open('nodemap.json', 'w') as f:
+            json.dump(node_map('AB1KI', {'KS1R-15': dict(self.OLD)}, path_history={'KS1R': []}), f)
+        data = self.quiet(self.crawler._load_existing_data, 'nodemap.json')
+        self.assertNotIn('path_history', data)
+        self.assertNotIn('successful_path', data['nodes']['KS1R-15'])
+
+
+class OwnNodeTest(NodemapTest):
+
+    def test_node_sharing_its_call_uses_its_own_record_and_ports(self):
+        with open('bpq32.cfg', 'w') as f:
+            f.write('SIMPLE\nNODECALL=WD1O-14\n')
+        crawler = self.quiet(nodemap.NodeCrawler, port=8010, resolve_locations=False)
+        self.assertEqual((crawler.callsign, crawler.own_ssid), ('WD1O', 'WD1O-14'))
+        nodes = {'WD1O-15': {'neighbors': ['AB1KI'], 'heard_on_ports': [['N1QFY', 5]]},
+                 'WD1O-14': {'neighbors': ['N1QFY'], 'heard_on_ports': [['N1QFY', 1]]},
+                 'N1QFY-15': {'neighbors': ['AB1KI'], 'heard_on_ports': [['AB1KI', 2]]}, 'AB1KI-15': {}}
+        crawler.loaded_nodes = nodes
+        crawler._load_node_ports(nodes)
+        self.assertEqual(crawler._find_alternate_path('AB1KI'), ['N1QFY'])
+        self.assertEqual(crawler._find_path_to_node('AB1KI', nodes), ['N1QFY'])
+        self.assertEqual(crawler.node_route_ports['WD1O'], {'N1QFY': 1})
+        self.assertEqual(crawler.node_route_ports['N1QFY'], {'AB1KI': 2})
 
 
 if __name__ == '__main__':
