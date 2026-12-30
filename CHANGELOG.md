@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
-- **utilities/nodemap.py 1.11.0**: a crawl only counts as successful once the
+- **utilities/nodemap.py 1.11.1**: a crawl only counts as successful once the
   node has answered.
   - A link that drops mid-crawl, or a node that connects and says nothing, is
     now a failed crawl. It used to be saved as a complete one that found no
@@ -25,8 +25,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - Two nodes sharing a call sign (WD1O-14, WD1O-15) keep separate records,
     dates and links. Routes and connects use the one the previous hop links to. One
     run still crawls only one of the two.
-  - `-c` tries another route when a hop fails. It never loaded the map it
-    needed for that, so it always reported "all routes blocked".
+  - `-c` prefers links with a measured quality, and tries up to four other
+    routes when a hop fails. It never loaded the map it needed for that, so it
+    always reported "all routes blocked".
+  - A failed link rules out that link, not the node at the end of it. A node is
+    only counted as failed or offline if it was called and did not answer.
   - `nodes_crawled_this_run` lists each node with its SSID, and
     `utc_offset_minutes` is new, so MEPN can date a crawl correctly.
   - `--merge` combines maps crawled from different nodes. The newest crawl of

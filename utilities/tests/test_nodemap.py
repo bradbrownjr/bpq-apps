@@ -187,6 +187,62 @@ class CrawlTest(NodemapTest):
         self.assertTrue(record['last_crawled'])
 
 
+class RouteTest(NodemapTest):
+
+    NODES = {
+        'WS1EC': {'direct_routes': {'WD1O': {'quality': 240, 'port': 1}}},
+        'WD1O-14': {'direct_routes': {'N1QFY': 200, 'KS1R': 200}},
+        'N1QFY-15': {'neighbors': ['AB1KI']},                       # heard only
+        'KS1R-15': {'direct_routes': {'AB1KI': 240}}, 'AB1KI-15': {'neighbors': ['K1WJY']},
+        'K1WJY-10': {}}
+
+    def run_c(self, dead_links):
+        """Run -c K1WJY-10 with some links dead. Returns (crawler, paths tried)."""
+        with open('nodemap.json', 'w') as f:
+            json.dump({'nodes': self.NODES, 'connections': []}, f)
+        crawler = self.new_crawler()
+        crawler.cli_forced_ssids = {'K1WJY': 'K1WJY-10'}
+        tried = []
+
+        def connect(path):
+            hops = [p.split('-')[0] for p in path]
+            tried.append(hops[:-1])
+            for link in zip(['WS1EC'] + hops, hops):
+                crawler.last_failed_link = link
+                if link in dead_links:
+                    return None
+            return FakeNode(lambda command: PBBS_PROMPT)
+        crawler._connect_to_node = connect
+        self.quiet(crawler.crawl_network, forced_target='K1WJY')
+        return crawler, tried
+
+    def test_measured_link_is_preferred_to_one_only_heard(self):
+        self.assertEqual(self.run_c(())[1], [['WD1O', 'KS1R', 'AB1KI']])
+
+    def test_failed_link_does_not_rule_out_the_node_behind_it(self):
+        crawler, tried = self.run_c({('KS1R', 'AB1KI')})
+        self.assertEqual(tried, [['WD1O', 'KS1R', 'AB1KI'], ['WD1O', 'N1QFY', 'AB1KI']])
+        self.assertIn('K1WJY', crawler.freshly_crawled)
+
+    def test_node_never_called_is_not_counted_as_failed(self):
+        crawler, tried = self.run_c({('KS1R', 'AB1KI'), ('N1QFY', 'AB1KI')})
+        self.assertEqual(len(tried), 2)
+        self.assertEqual(crawler.failed, {'K1WJY'})                 # still reported
+        self.assertEqual(crawler.node_history.get('K1WJY', {}).get('consecutive_failures', 0), 0)
+        self.assertNotIn(crawler._node_status('K1WJY-10', {}), ('offline', 'unreachable'))
+
+    def test_node_that_does_not_answer_is_counted(self):
+        crawler, _ = self.run_c({('AB1KI', 'K1WJY')})
+        self.assertEqual(crawler.node_history['K1WJY']['consecutive_failures'], 1)
+        self.assertEqual(crawler._node_status('K1WJY-10', {}), 'unreachable')
+
+    def test_known_good_path_does_not_repeat_the_target(self):
+        self.crawler._record_path_result('K1WJY-10', ['WD1O', 'N1QFY', 'AB1KI', 'K1WJY-10'], True)
+        self.assertEqual(self.crawler._find_path_to_node('K1WJY', self.NODES), ['WD1O', 'N1QFY', 'AB1KI'])
+        self.crawler.failed_links.add(('N1QFY', 'AB1KI'))
+        self.assertEqual(self.crawler._find_path_to_node('K1WJY', self.NODES), ['WD1O', 'KS1R', 'AB1KI'])
+
+
 class PortTest(NodemapTest):
 
     def check(self, description, port_type, frequency):
@@ -415,8 +471,12 @@ class MergeTest(NodemapTest):
 class OwnNodeTest(NodemapTest):
 
     def test_node_sharing_its_call_uses_its_own_record_and_ports(self):
-        with open('bpq32.cfg', 'w') as f:
+        # The first place looked, so a real node's own config is not found
+        os.makedirs('linbpq')
+        os.makedirs('utilities')
+        with open('linbpq/bpq32.cfg', 'w') as f:
             f.write('SIMPLE\nNODECALL=WD1O-14\n')
+        os.chdir('utilities')
         crawler = self.quiet(nodemap.NodeCrawler, port=8010, resolve_locations=False)
         self.assertEqual((crawler.callsign, crawler.own_ssid), ('WD1O', 'WD1O-14'))
         nodes = {'WD1O-15': {'neighbors': ['AB1KI'], 'heard_on_ports': [['N1QFY', 5]]},

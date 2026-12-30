@@ -47,10 +47,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.11.0
+Version: 1.11.1
 """
 
-__version__ = '1.11.0'
+__version__ = '1.11.1'
 
 import sys
 import socket
@@ -1191,8 +1191,13 @@ class NodeCrawler:
         self.target_only_mode = False  # When True, only crawl target node (no neighbor discovery)
         self.target_callsign = None  # The specific target callsign when using --callsign
         self.silent_mode = False  # When True, skip all interactive prompts (for cron/scripts)
-        self.failed_relays = set()  # Intermediates that failed as relays this session: {base_callsign}
-        self.last_failed_relay = None  # The specific hop that failed in last _connect_to_node call
+        # Links that failed this session, as (from, to) base calls. A failed
+        # link says nothing about the node: AB1KI may not answer N1QFY and
+        # still answer KS1R.
+        self.failed_links = set()
+        self.last_failed_link = None  # The link being tried by _connect_to_node
+        self.reroutes = {}           # base call -> other routes tried this run
+        self.not_reached = {}        # base call -> why it was never called this run
         self.loaded_nodes = {}  # Node data loaded from nodemap.json: {callsign: {neighbors, ...}}
 
         # -- Callsign quality control ------------------------------------
@@ -1461,51 +1466,13 @@ class NodeCrawler:
         return min(45 + (hop_count * 45), 240)
     
     def _find_alternate_path(self, target_base):
+        """Best path to a node over links that have not failed this session.
+
+        Returns the intermediate base calls, or None if no route is left.
         """
-        BFS through known node data to find a path to target_base that avoids
-        nodes in self.failed_relays. Used to re-route after an intermediate times out.
-
-        Args:
-            target_base: Base callsign of target node (no SSID)
-
-        Returns:
-            List of intermediate base callsigns (path to pass to crawl_node), or None if not found.
-            Empty list means target is a direct neighbor of local node.
-        """
-        local_base = self.callsign.split('-')[0] if '-' in self.callsign else self.callsign
-
-        # BFS: (current_base, path_to_current)
-        queue = deque()
         known = dict(self.loaded_nodes)
         known.update(self.nodes)
-        queue.append((self._hop_record(known, local_base, {}), []))
-        visited = {local_base}
-
-        while queue:
-            current_info, path = queue.popleft()
-            neighbors = current_info.get('neighbors', [])
-
-            for neighbor in neighbors:
-                neighbor_base = neighbor.split('-')[0] if '-' in neighbor else neighbor
-                if neighbor_base in visited:
-                    continue
-                # Skip failed relays (but allow them as the FINAL target)
-                if neighbor_base in self.failed_relays and neighbor_base != target_base:
-                    if self.verbose:
-                        print("    Alt-path BFS: skipping failed relay {}".format(neighbor_base))
-                    continue
-                visited.add(neighbor_base)
-
-                new_path = path + [neighbor_base]
-
-                if neighbor_base == target_base:
-                    # Found it - new_path includes target; return only the intermediates
-                    return path  # path = intermediates before target
-
-                # Continue BFS deeper
-                queue.append((self._hop_record(known, neighbor_base, current_info), new_path))
-
-        return None  # No alternate path found
+        return self._find_path_to_node(target_base, known)
 
     def _verify_netrom_route(self, tn, target):
         """
@@ -1670,9 +1637,9 @@ class NodeCrawler:
             # Connect through nodes in path (for multi-hop or direct connections from local node)
             for i, callsign in enumerate(path):
                 # Track which hop we are attempting - if this iteration returns None,
-                # last_failed_relay will correctly point to the actual failing hop
+                # last_failed_link will correctly point to the actual failing hop
                 # (not path[-1] which may be a different node entirely)
-                self.last_failed_relay = callsign.split('-')[0] if '-' in callsign else callsign
+                self.last_failed_link = (_base_call(path[i-1] if i > 0 else self.callsign), _base_call(callsign))
                 # Strategy: Prefer direct connection (C PORT CALL-SSID) when we have port info
                 # This bypasses NetRom routing and is faster for direct neighbors
                 # Fallback to NetRom alias (C ALIAS) if no port info available
@@ -2751,6 +2718,16 @@ class NodeCrawler:
                 edges.setdefault(target, 60)
         return graph
 
+    def _failed_link_in(self, hops):
+        """The first link that failed this session on a path from here, or None."""
+        previous = _base_call(self.callsign)
+        for hop in hops:
+            link = (previous, _base_call(hop))
+            if link in self.failed_links:
+                return link
+            previous = link[1]
+        return None
+
     def _find_path_to_node(self, target_callsign, nodes_data):
         """Find the best path from the local node to a target.
 
@@ -2777,7 +2754,9 @@ class NodeCrawler:
         for attempt in reversed(self.path_history.get(target, [])):
             if attempt.get('ok') and attempt.get('path') is not None:
                 path = [_base_call(p) for p in attempt['path']]
-                if all(hop in graph for hop in path):
+                if path[-1:] == [target]:
+                    path.pop()       # recorded with the target on the end
+                if all(hop in graph for hop in path) and not self._failed_link_in(path + [target]):
                     if self.verbose:
                         print("  Reusing known-good path to {}: {}".format(
                             target, ' > '.join(path) or 'direct'))
@@ -2804,10 +2783,8 @@ class NodeCrawler:
                     continue
                 # Higher NET/ROM quality means a cheaper edge.
                 edge_cost = max(1, 256 - int(quality)) + HOP_COST
-                # An intermediate that already failed as a relay this session
-                # is not forbidden, just made expensive.
-                if neighbor in self.failed_relays:
-                    edge_cost += 500
+                if (current, neighbor) in self.failed_links:
+                    continue
                 candidate = cost + edge_cost
                 if candidate < best.get(neighbor, float('inf')):
                     best[neighbor] = candidate
@@ -3858,6 +3835,7 @@ class NodeCrawler:
     # real, wanted part of the map.
     STALE_AFTER_DAYS = 7
     OFFLINE_AFTER_FAILURES = 3
+    MAX_REROUTES = 4             # other routes to try per node, each costs minutes on RF
     RECENT_HEARD_SECONDS = 86400
 
     @staticmethod
@@ -4119,7 +4097,7 @@ class NodeCrawler:
         # For multi-hop: callsign=KS1R, path=[KC1JMH] -> C KC1JMH-15, then C KS1R-15
         connect_path = path + [callsign] if path else ([callsign] if callsign != self.callsign else [])
         
-        self.last_failed_relay = None  # Reset before connection attempt
+        self.last_failed_link = None  # Reset before connection attempt
         tn = self._connect_to_node(connect_path)
 
         # Record how this path fared so the next crawl can start with the one
@@ -4127,8 +4105,13 @@ class NodeCrawler:
         self._record_path_result(callsign, connect_path, bool(tn))
         # Connecting is not a successful crawl yet: that is recorded further
         # down, once the node has actually answered something.
+        failed_link = self.last_failed_link or (_base_call(self.callsign), _base_call(callsign))
         if not tn:
-            self._record_crawl_result(callsign, False, reason='connection failed')
+            if failed_link[1] == _base_call(callsign):
+                self._record_crawl_result(callsign, False, reason='connection failed')
+            else:
+                # A hop on the way failed, so this node was never called
+                self.not_reached[_base_call(callsign)] = '{} could not reach {}'.format(*failed_link)
 
         # Send 'Starting crawl' notification after successful connection to local node
         if tn and not path and callsign == self.callsign:
@@ -4138,12 +4121,7 @@ class NodeCrawler:
             
             # Track this as an intermittent/unreliable link
             # Don't add to self.failed - node may be reachable from other paths
-            if path:
-                # Multi-hop: track connection from last hop
-                link_key = (path[-1], callsign)
-            else:
-                # Direct: track from local node
-                link_key = (self.callsign if self.callsign else 'LOCAL', callsign)
+            link_key = failed_link
             
             if link_key not in self.intermittent_links:
                 self.intermittent_links[link_key] = []
@@ -4156,37 +4134,27 @@ class NodeCrawler:
                 fail_msg = "{} failed to reach {}".format(path[-1], callsign)
             self._send_notification(fail_msg)
             
-            # Mark this node as a failed relay so the main queue loop can skip
-            # every OTHER already-queued path that routes through it, instead
-            # of spending a full login+connect cycle re-discovering the same
-            # failure one target at a time. Direct (path=[]) failures count
-            # too, not just intermediate-hop failures: a direct neighbor that
-            # just failed is exactly as unusable as a relay for any deeper
-            # target that would have gone through it.
-            failed_relay = (self.last_failed_relay
-                             or (path[-1].split('-')[0] if path and '-' in path[-1] else
-                                 (path[-1] if path else callsign.split('-')[0] if '-' in callsign else callsign)))
-            newly_failed = failed_relay not in self.failed_relays
-            if newly_failed:
-                self.failed_relays.add(failed_relay)
-
-            # If there were intermediate hops, try to find an alternative path to the target
-            if path:
-                if newly_failed:
-                    colored_print("  Marking {} as failed relay - searching for alternate path to {}".format(failed_relay, callsign), Colors.YELLOW)
-
-                    # BFS through known nodes to find alternate path avoiding failed relays
-                    target_base = callsign.split('-')[0] if '-' in callsign else callsign
-                    alt_path = self._find_alternate_path(target_base)
-                    if alt_path is not None:
-                        queue_key = (callsign, tuple(alt_path))
-                        if queue_key not in self.queued_paths:
-                            self.queue.appendleft((callsign, alt_path, 0))  # High priority
-                            self.queued_paths.add(queue_key)
-                            alt_desc = ' -> '.join(alt_path) if alt_path else '(direct)'
-                            colored_print("  Re-queuing {} via alternate path: {}".format(callsign, alt_desc), Colors.CYAN)
-                    else:
-                        colored_print("  No alternate path found to {} (all routes blocked)".format(callsign), Colors.YELLOW)
+            # Remember the link, so nothing else queued over it costs a full
+            # login and connect to fail the same way, then look for a route
+            # that avoids it.
+            newly_failed = failed_link not in self.failed_links
+            self.failed_links.add(failed_link)
+            target_base = _base_call(callsign)
+            if path and newly_failed:
+                colored_print("  {} could not reach {} - looking for another route to {}".format(
+                    failed_link[0], failed_link[1], callsign), Colors.YELLOW)
+                alt_path = self._find_alternate_path(target_base)
+                if alt_path is None:
+                    colored_print("  No other route to {} in the map".format(callsign), Colors.YELLOW)
+                elif self.reroutes.get(target_base, 0) >= self.MAX_REROUTES:
+                    colored_print("  Giving up on {} after {} other routes".format(
+                        callsign, self.MAX_REROUTES), Colors.YELLOW)
+                elif (callsign, tuple(alt_path)) not in self.queued_paths:
+                    self.reroutes[target_base] = self.reroutes.get(target_base, 0) + 1
+                    self.queue.appendleft((callsign, alt_path, 0))
+                    self.queued_paths.add((callsign, tuple(alt_path)))
+                    colored_print("  Next route for {}: {}".format(
+                        callsign, ' > '.join(alt_path) or 'direct'), Colors.CYAN)
             
             # Note: NOT adding to self.failed - node can still be explored from other neighbors
             # This allows mapping intermittent/poor connections while still discovering the node
@@ -5755,51 +5723,8 @@ class NodeCrawler:
                         print("Loaded {} SSID mappings and {} port mappings from topology".format(
                             len(self.netrom_ssid_map), len(self.route_ports)))
                     
-                    # BFS to find shortest path
-                    queue = [(self.callsign, self._hop_record(nodes_data, self.callsign, {}), [])]
-                    visited = {self.callsign}
-                    found_path = False
-                    forced_path = []
-                    
-                    if self.verbose:
-                        print("Starting BFS from {} (looking for {})".format(self.callsign, target_base))
-                        print("Available nodes in topology: {}".format(', '.join(sorted(nodes_data.keys()))))
-                    
-                    while queue and not found_path:
-                        current, current_info, path = queue.pop(0)
-                        neighbors = current_info.get('neighbors', [])
-                        
-                        if self.verbose and neighbors:
-                            print("  Checking {} neighbors: {}".format(current, neighbors))
-                        
-                        for neighbor in neighbors:
-                            if neighbor in visited:
-                                continue
-                            visited.add(neighbor)
-                            new_path = path + [neighbor]
-                            
-                            if neighbor == target_base:
-                                forced_path = path
-                                found_path = True
-                                if self.verbose:
-                                    if forced_path:
-                                        print("Found {} reachable via: {}".format(target_base, ' -> '.join(forced_path)))
-                                    else:
-                                        print("Found {} as direct neighbor".format(target_base))
-                                break
-                            
-                            neighbor_info = self._hop_record(nodes_data, neighbor, current_info)
-                            neighbor_neighbors = neighbor_info.get('neighbors', [])
-                            if self.verbose and neighbor_neighbors:
-                                print("    {} has neighbors: {} (looking for {})".format(neighbor, neighbor_neighbors[:5] if len(neighbor_neighbors) > 5 else neighbor_neighbors, target_base))
-                            if target_base in neighbor_neighbors:
-                                forced_path = new_path
-                                found_path = True
-                                if self.verbose:
-                                    print("Found {} reachable via: {}".format(target_base, ' -> '.join(forced_path)))
-                                break
-                            
-                            queue.append((neighbor, neighbor_info, new_path))
+                    forced_path = self._find_path_to_node(target_base, nodes_data)
+                    found_path = forced_path is not None
                     
                     if found_path:
                         # Queue the target with found path
@@ -5892,25 +5817,15 @@ class NodeCrawler:
                     print("Skipping {} ({} hops > max {})".format(callsign, hop_distance, self.max_hops))
                     continue
 
-            # Don't spend a full login+connect cycle re-discovering a
-            # failure we already know about this session. Every path that
-            # routes through an already-failed relay is doomed at that same
-            # hop - retrying it costs real RF airtime for zero new
-            # information. (This is what would have kept firing on every
-            # queued item behind KC1JMH before this check existed: 12
-            # queued targets, 12 identical ~50s failures, one after another.)
-            blocked_via = None
-            for hop in path:
-                if _base_call(hop) in self.failed_relays:
-                    blocked_via = hop
-                    break
-            if blocked_via is None and not path and _base_call(callsign) in self.failed_relays:
-                blocked_via = callsign
-            if blocked_via:
-                colored_print("  Skipping {} - {} already failed this session, no point retrying".format(
-                    callsign, blocked_via), Colors.YELLOW)
-                self._record_crawl_result(callsign, False,
-                                          reason='blocked by known-failed relay {}'.format(_base_call(blocked_via)))
+            # Don't spend a full login and connect on a path with a link that
+            # already failed this session. With one dead link near the start,
+            # that was 12 queued targets and 12 identical ~50s failures.
+            blocked = self._failed_link_in(list(path) + [callsign]) if callsign != self.callsign else None
+            if blocked:
+                colored_print("  Skipping {} - {} could not reach {} this session".format(
+                    callsign, blocked[0], blocked[1]), Colors.YELLOW)
+                self.not_reached.setdefault(
+                    _base_call(callsign), '{} could not reach {}'.format(*blocked))
                 continue
 
             self.crawl_node(callsign, path)
@@ -5930,7 +5845,7 @@ class NodeCrawler:
         # was never subsequently reached by any path (self.freshly_crawled)
         # - preserving the original "don't blacklist mid-crawl" intent while
         # making the final report honest about what never got in.
-        self.failed = {base for base in self.crawl_failures
+        self.failed = {base for base in set(self.crawl_failures) | set(self.not_reached)
                        if base not in self.freshly_crawled}
         if self.failed:
             colored_print("Failed connections: {} nodes".format(len(self.failed)), Colors.YELLOW)
