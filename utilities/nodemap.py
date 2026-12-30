@@ -47,10 +47,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.9.6
+Version: 1.10.0
 """
 
-__version__ = '1.9.6'
+__version__ = '1.10.0'
 
 import sys
 import socket
@@ -302,6 +302,12 @@ class CallsignValidator:
 def _now():
     """Timestamp in the fixed-width format the rest of the export already uses."""
     return time.strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _utc_offset_minutes():
+    """Local time minus UTC, in minutes, right now."""
+    offset = time.altzone if time.localtime().tm_isdst > 0 else time.timezone
+    return -offset // 60
 
 
 def _base_call(callsign):
@@ -1040,6 +1046,52 @@ def load_qrz_credentials(verbose=False):
     return None, None
 
 
+class SessionLost(Exception):
+    """The far node went away in the middle of a crawl."""
+
+
+# A line saying our own session ended ("*** Disconnected from Stream 1").
+# Anything after it was not said by the node being crawled.
+SESSION_ENDED_RE = re.compile(r'^[ \t]*\*\*\*[ \t]*disconnected\b', re.IGNORECASE | re.MULTILINE)
+
+# Prompts of TNC mailboxes. They have no PORTS/NODES/ROUTES, and the words in
+# their help text are not applications. Taken from live WD1F-1/W1KRP-1
+# (Kantronics PBBS) and W1ZE-1 (AEA PK-232M) sessions.
+MAILBOX_RE = re.compile(r'ENTER COMMAND:\s+B,J,K,L|\[AEA PK-', re.IGNORECASE)
+
+# "CCEMA:WS1EC-15}" or "N1LJK-15}", the prompt a BPQ node starts each reply with.
+NODE_PROMPT_RE = re.compile(r'^\s*(?:\w+:)?\w+(?:-\d+)?\}', re.MULTILINE)
+
+# "IP" only counts as a word of its own, so "Dipole" and "equipment" stay RF.
+IP_PORT_RE = re.compile(r'TELNET|AX/?IP|AX/?UDP|TCP|UDP|(?<![A-Z])IP(?![A-Z])')
+
+# US HF allocations in MHz, used to recognise a frequency typed without a unit.
+HF_BANDS = ((1.8, 2.0), (3.5, 4.0), (5.3, 5.41), (7.0, 7.3), (10.1, 10.15),
+            (14.0, 14.35), (18.068, 18.168), (21.0, 21.45), (24.89, 24.99),
+            (28.0, 29.7))
+
+
+def _port_frequency(description):
+    """Frequency in MHz from a port description, or None."""
+    match = re.search(r'(\d+(?:\.\d+)?)\s*(MHz|kHz)', description, re.IGNORECASE)
+    if match:
+        value = float(match.group(1))
+        if match.group(2).lower() == 'khz':
+            value = round(value / 1000.0, 6)
+        return value if 1.8 <= value <= 3000.0 else None
+    match = re.search(r'(\d+\.\d+)', description)
+    if not match:
+        return None
+    value = float(match.group(1))
+    if 30.0 <= value <= 3000.0:
+        return value
+    # Without a unit, a small number could be a firmware version. Only take
+    # one written to the kHz that falls inside an HF band.
+    if len(match.group(1).split('.')[1]) >= 3 and any(lo <= value <= hi for lo, hi in HF_BANDS):
+        return value
+    return None
+
+
 class NodeCrawler:
     """Crawls BPQ packet radio network to discover topology."""
     
@@ -1104,7 +1156,11 @@ class NodeCrawler:
         # self.nodes.keys() (which also includes every preloaded node) there
         # silently drops a still-true connection for any node this run didn't
         # actually touch, with nothing appended to replace it.
+        # Base calls, like node_history and crawl_failures. crawled_records
+        # keeps the SSID each one was crawled under, for the export.
         self.freshly_crawled = set()
+        self.crawled_records = set()
+        self.session_lost = False  # Set by _send_command when the far end goes away
         self.failed = set()  # Nodes that failed connection
         self.skipped_no_ssid = {}  # Nodes skipped due to tied SSID votes: {callsign: {votes}}
         self.skipped_no_route = set()  # Nodes skipped: not in any ROUTES table (unreachable)
@@ -2200,6 +2256,7 @@ class NodeCrawler:
         Returns:
             Decoded response string
         """
+        response = b''
         try:
             if self.verbose:
                 print("    Sending command: {}".format(command))
@@ -2235,7 +2292,6 @@ class NodeCrawler:
             quiet_window = min(4.0 + (timeout * 0.35), 25.0)
             poll_interval = 0.4
 
-            response = b''
             start_time = time.time()
             last_growth = start_time
 
@@ -2267,6 +2323,12 @@ class NodeCrawler:
                 time.sleep(poll_interval)
 
             decoded = response.decode('ascii', errors='ignore')
+
+            ended = SESSION_ENDED_RE.search(decoded)
+            if ended:
+                self.session_lost = True
+                print("    Session ended during {} command".format(command))
+                return decoded[:ended.start()]
             
             # Validate response content if expected
             if expect_content and expect_content.lower() not in decoded.lower():
@@ -2279,9 +2341,10 @@ class NodeCrawler:
                 display = decoded[:300] if len(decoded) > 300 else decoded
                 print("    {}".format(display.replace('\r\n', '\n    ')))
             return decoded
-        except EOFError:
+        except (EOFError, OSError):
+            self.session_lost = True
             print("    Connection lost during {} command".format(command))
-            return ""
+            return response.decode('ascii', errors='ignore')
         except:
             # Timeout or other error - try to get whatever is buffered
             try:
@@ -2498,23 +2561,26 @@ class NodeCrawler:
         # pair, which is how stations ended up mapped to a city of "Node".
         return LocationResolver.parse_info_text(output)
     
-    def _detect_node_type(self, info_output, prompt_chars, commands=None):
+    def _detect_node_type(self, info_output, commands=None, replies=()):
         """
         Detect node software type (BPQ, Kantronics, FBB, JNOS).
         
         Note: Detection from INFO text is unreliable (sysop-entered freeform).
-        Prompt character detection (> or :) is more reliable fallback.
+        The node prompt at the start of each reply is the fallback.
         Command list from ? output provides additional hints.
         
         Args:
             info_output: Output from INFO command
-            prompt_chars: Last characters received (prompt indicators)
             commands: List of available commands from ? output (optional)
+            replies: Raw replies to the other commands (optional)
             
         Returns:
-            String: 'BPQ', 'Kantronics', 'FBB', 'JNOS', or 'Unknown'
+            String: 'BPQ', 'Kantronics', 'FBB', 'JNOS', 'Mailbox', or 'Unknown'
         """
         info_upper = info_output.upper()
+
+        if any(MAILBOX_RE.search(text) for text in (info_output,) + tuple(replies)):
+            return 'Mailbox'
         
         # Kantronics KPC-3 Plus / X1J4 firmware detection
         # X1J4 firmware identifier, or Kantronics/KPC in INFO text
@@ -2534,13 +2600,26 @@ class NodeCrawler:
             return 'FBB'
         elif 'JNOS' in info_upper or 'NOS' in info_upper:
             return 'JNOS'
-        elif '>' in prompt_chars:
-            return 'BPQ'  # BPQ uses > prompt
-        elif ':' in prompt_chars:
-            return 'FBB'  # FBB uses : prompt
+        elif any(NODE_PROMPT_RE.search(text) for text in (info_output,) + tuple(replies)):
+            return 'BPQ'
         
         return 'Unknown'
     
+    @staticmethod
+    def _tidy_record(node):
+        """Correct what older versions stored wrongly, without a re-crawl."""
+        # A dropped session's notice, saved as if it were the node's INFO.
+        info = node.get('info') or ''
+        ended = SESSION_ENDED_RE.search(info)
+        if ended:
+            node['info'] = info[:ended.start()].strip()
+        # A mailbox taken for a BPQ node, its help text read as applications.
+        text = '{} {}'.format(node.get('info') or '', ' '.join(
+            c for c in (node.get('commands') or []) if isinstance(c, str)))
+        if node.get('type') == 'Mailbox' or MAILBOX_RE.search(text):
+            node['type'] = 'Mailbox'
+            node['applications'] = []
+
     def _load_existing_data(self, filename):
         """Load existing nodemap data if available."""
         if not os.path.exists(filename):
@@ -3202,20 +3281,11 @@ class NodeCrawler:
             # Try to extract speed (baud rate) from description
             # Look for patterns like "1200 BAUD", "@ 1200 b/s", "1200 Baud"
             speed = None
-            speed_match = re.search(r'@?\s*(\d+)\s*(?:b/s|baud|BAUD)', rest, re.IGNORECASE)
+            speed_match = re.search(r'@?\s*(\d+)\s*(?:b/s|bps|baud)', rest, re.IGNORECASE)
             if speed_match:
                 speed = int(speed_match.group(1))
             
-            # Try to extract frequency from description
-            # Look for patterns like "433.300 MHz", "145.050 MHz", "144.930 MHz", "144.990" (MHz implied)
-            frequency = None
-            freq_match = re.search(r'(\d+\.\d+)\s*(?:MHz)?', rest, re.IGNORECASE)
-            if freq_match:
-                freq_str = freq_match.group(1)
-                # Only parse if it looks like a frequency (30-3000 MHz range for amateur radio)
-                freq_val = float(freq_str)
-                if 30.0 <= freq_val <= 3000.0:
-                    frequency = freq_val
+            frequency = _port_frequency(rest)
             
             # Full description is everything after port number
             description = rest
@@ -3224,22 +3294,23 @@ class NodeCrawler:
             desc_upper = description.upper()
             
             # Check for IP-based ports first
-            if any(x in desc_upper for x in ['TELNET', 'TCP', 'IP', 'UDP', 'AX/IP', 'AXIP', 'AXUDP']):
+            if IP_PORT_RE.search(desc_upper):
                 port_type = 'ip'
                 is_rf = False
-            # Check for HF digital modes (slow, typically 300 baud or less)
-            # Match standalone "HF" or mode names like VARA, ARDOP, PACTOR
-            elif any(x in desc_upper for x in ['VARA', 'ARDOP', 'PACTOR', 'WINMOR', 'PACKET HF', 'HF PACKET', ' HF', 'HF ']):
+            # A stated frequency settles HF or not, so "145.030 VARA FM" is
+            # VHF even though VARA is usually HF.
+            elif frequency:
+                port_type = 'hf' if frequency < 30.0 else 'rf'
+                is_rf = True
+            # "VARA FM" with no frequency is still an FM (VHF/UHF) port
+            elif re.search(r'\bVARA\s*FM\b', desc_upper):
+                port_type = 'rf'
+                is_rf = True
+            # HF digital modes, or HF or an HF band ("40M") named outright
+            elif re.search(
+                    r'VARA|ARDOP|PACTOR|WINMOR|\bHF\b|\b(?:160|80|60|40|30|20|17|15|12|10)\s?M\b', desc_upper):
                 port_type = 'hf'
                 is_rf = True  # HF is RF, but we may want to skip it
-            # Check if description is just "HF" or starts/ends with HF
-            elif desc_upper == 'HF' or desc_upper.startswith('HF ') or desc_upper.endswith(' HF'):
-                port_type = 'hf'
-                is_rf = True
-            # Check for HF by frequency (below 30 MHz)
-            elif frequency and frequency < 30.0:
-                port_type = 'hf'
-                is_rf = True
             # Check for HF by slow speed (300 baud or less typically HF)
             elif speed and speed <= 300:
                 port_type = 'hf'
@@ -3783,8 +3854,10 @@ class NodeCrawler:
                 'first_seen': node.get('first_seen') or node.get('timestamp'),
                 'last_seen': node.get('last_seen'),
                 'last_crawled': node.get('last_crawled'),
-                'crawl_successes': node.get('crawl_successes', 0),
-                'crawl_attempts': node.get('crawl_attempts', 0),
+                # Records from before these counters existed read 0 even
+                # when the ports in them prove we once got in.
+                'crawl_successes': node.get('crawl_successes', 0) or (1 if node.get('ports') else 0),
+                'crawl_attempts': node.get('crawl_attempts', 0) or (1 if node.get('ports') else 0),
                 'consecutive_failures': node.get('consecutive_failures', 0),
             }
         for key, record in (self.loaded_connection_history or {}).items():
@@ -3792,7 +3865,7 @@ class NodeCrawler:
 
     def _record_crawl_result(self, callsign, success, reason=None):
         """Update attempt/success counters for one node."""
-        history = self.node_history.setdefault(callsign, {})
+        history = self.node_history.setdefault(_base_call(callsign), {})
         history['crawl_attempts'] = history.get('crawl_attempts', 0) + 1
         if success:
             history['crawl_successes'] = history.get('crawl_successes', 0) + 1
@@ -4012,8 +4085,10 @@ class NodeCrawler:
         # Record how this path fared so the next crawl can start with the one
         # that worked instead of rediscovering it hop by hop over RF.
         self._record_path_result(callsign, connect_path, bool(tn))
-        self._record_crawl_result(callsign, bool(tn),
-                                  reason=None if tn else 'connection failed')
+        # Connecting is not a successful crawl yet: that is recorded further
+        # down, once the node has actually answered something.
+        if not tn:
+            self._record_crawl_result(callsign, False, reason='connection failed')
 
         # Send 'Starting crawl' notification after successful connection to local node
         if tn and not path and callsign == self.callsign:
@@ -4102,17 +4177,38 @@ class NodeCrawler:
         }
         
         try:
+            def keep_partial():
+                """Save what was read before the crawl was cut short."""
+                if not (partial_data.get('info') or partial_data.get('ports')
+                        or partial_data.get('neighbors') or partial_data.get('routes')):
+                    return False
+                colored_print("  Saving partial crawl data for {}...".format(callsign), Colors.YELLOW)
+                self.nodes[callsign] = partial_data
+                self.visited.add(callsign)  # Mark as visited to avoid re-crawl loops
+                return True
+
             # Helper to check if we've exceeded deadline
             def check_deadline():
                 if time.time() > operation_deadline:
                     colored_print("  Operation timeout for {} ({} hops)".format(callsign, hop_count), Colors.YELLOW)
-                    # Save partial data before timeout
-                    if partial_data.get('info') or partial_data.get('ports') or partial_data.get('neighbors'):
-                        colored_print("  Saving partial crawl data for {}...".format(callsign), Colors.YELLOW)
-                        self.nodes[callsign] = partial_data
-                        self.visited.add(callsign)  # Mark as visited to avoid re-crawl loops
+                    kept = keep_partial()
+                    self._record_crawl_result(callsign, kept,
+                                              reason=None if kept else 'timed out with no reply')
                     return True
                 return False
+
+            def ask(command, **kwargs):
+                """Send one command, and stop the crawl if the node went away.
+
+                Without this every later command reads back empty and the
+                node is stored as a complete crawl that found nothing.
+                """
+                reply = self._send_command(tn, command, timeout=cmd_timeout, **kwargs)
+                if self.session_lost:
+                    raise SessionLost(command)
+                return reply
+
+            self.session_lost = False
             
             # Inter-command delay scales with hop count
             # Over multi-hop RF, need time for responses to fully arrive
@@ -4123,12 +4219,14 @@ class NodeCrawler:
             if check_deadline():
                 return
             try:
-                help_output = self._send_command(tn, '?', timeout=cmd_timeout, expect_content=None)
+                help_output = ask('?')
                 if self.verbose:
                     cmds_summary = ' '.join(help_output.split()[:20])
                     print("  Available commands: {}".format(cmds_summary))
                     self._debug_log("Available commands: {}".format(cmds_summary))
                 time.sleep(inter_cmd_delay)
+            except SessionLost:
+                raise
             except Exception as e:
                 if self.verbose:
                     print("  Note: ? command not available or failed: {}".format(e))
@@ -4136,7 +4234,7 @@ class NodeCrawler:
             # Get PORTS to identify RF ports
             if check_deadline():
                 return
-            ports_output = self._send_command(tn, 'PORTS', timeout=cmd_timeout, expect_content='Port')
+            ports_output = ask('PORTS', expect_content='Port')
             ports_list = self._parse_ports(ports_output)
             partial_data['ports'] = ports_list  # Save partial
             time.sleep(inter_cmd_delay)
@@ -4145,7 +4243,7 @@ class NodeCrawler:
             # NODES shows routing table (all reachable nodes), not RF neighbors
             if check_deadline():
                 return
-            nodes_output = self._send_command(tn, 'NODES', timeout=cmd_timeout, expect_content=':')
+            nodes_output = ask('NODES', expect_content=':')
             all_aliases, netrom_ssids_from_nodes, _ = self._parse_nodes_aliases(nodes_output)
             # Discard neighbors_from_nodes - NODES is routing table, not neighbor list
             time.sleep(inter_cmd_delay)
@@ -4190,7 +4288,7 @@ class NodeCrawler:
             # ROUTES is AUTHORITATIVE for node SSIDs - direct neighbor entries show actual node SSID
             if check_deadline():
                 return
-            routes_output = self._send_command(tn, 'ROUTES', timeout=cmd_timeout)
+            routes_output = ask('ROUTES')
             routes, route_ports, routes_ssids, direct_neighbors, direct_ports = self._parse_routes(routes_output)
             partial_data['routes'] = routes  # Save partial
             partial_data['direct_routes'] = {
@@ -4233,7 +4331,7 @@ class NodeCrawler:
                     return
                 if self.verbose:
                     print("  No ports detected (possibly Kantronics/X1J4) - sending plain MHEARD")
-                mheard_output = self._send_command(tn, 'MHEARD', timeout=cmd_timeout, expect_content='Callsign')
+                mheard_output = ask('MHEARD', expect_content='Callsign')
                 time.sleep(inter_cmd_delay)
                 
                 # Detect Kantronics columnar format (has "Pkts" and "dBm" in header)
@@ -4347,7 +4445,7 @@ class NodeCrawler:
                 if check_deadline():
                     return
                 port_num = port_info['number']
-                mheard_output = self._send_command(tn, 'MHEARD {}'.format(port_num), timeout=cmd_timeout, expect_content='Heard')
+                mheard_output = ask('MHEARD {}'.format(port_num), expect_content='Heard')
                 time.sleep(inter_cmd_delay)
                 lines = mheard_output.split('\n')
 
@@ -4541,7 +4639,8 @@ class NodeCrawler:
             # Get INFO
             if check_deadline():
                 return
-            info_output = self._send_command(tn, 'INFO', timeout=cmd_timeout)
+            info_output = ask('INFO')
+            partial_data['info'] = info_output.strip()  # Save partial
             location = self._parse_info(info_output)
 
             # Climb the resolution ladder for anything INFO did not state
@@ -4569,11 +4668,22 @@ class NodeCrawler:
             # Get available commands (? command)
             if check_deadline():
                 return
-            commands_output = self._send_command(tn, '?', timeout=cmd_timeout)
+            commands_output = ask('?')
             commands, applications = self._parse_commands(commands_output)
             
             # Detect node type (pass commands list for Kantronics detection via 'Adc')
-            node_type = self._detect_node_type(info_output, '>:', commands)
+            node_type = self._detect_node_type(
+                info_output, commands, (ports_output, nodes_output, routes_output, commands_output))
+            if node_type == 'Mailbox':
+                applications = []
+
+            # Connected, but nothing we asked was answered. That is a failed
+            # crawl, not a node with no ports, neighbors or applications.
+            if not (ports_list or all_aliases or routes or all_neighbors
+                    or info_output.strip() or commands):
+                colored_print("  {} connected but answered nothing".format(callsign), Colors.YELLOW)
+                self._record_crawl_result(callsign, False, reason='connected but no reply')
+                return
             
             # Store node data
             # Note: INFO-derived data (location, applications, type from keywords) is marked
@@ -4671,7 +4781,10 @@ class NodeCrawler:
                 'banner_ssid': banner_ssid,  # Exact CALL-SSID from this session's own prompt
                 'applications': applications,  # From ? command (BBS, CHAT, RMS, etc.)
                 'commands': commands,  # From ? command (all available commands)
-                'port_audit': port_audit  # HF/IP stations heard but not crawled (awareness only)
+                'port_audit': port_audit,  # HF/IP stations heard but not crawled (awareness only)
+                # Written even when False: the export merges field by field, so
+                # leaving it out would keep an old True forever.
+                'partial': False
             }
             
             # Update node_route_ports with freshly crawled port data
@@ -4841,7 +4954,15 @@ class NodeCrawler:
             # (if any) already appended above - see self.freshly_crawled's own
             # comment in __init__ for why this has to be tracked separately
             # from self.visited.
-            self.freshly_crawled.add(callsign)
+            self.freshly_crawled.add(_base_call(callsign))
+            self.crawled_records.add(callsign)
+            self._record_crawl_result(callsign, True)
+
+        except SessionLost as lost:
+            colored_print("  Lost {} during {} - not counted as crawled".format(callsign, lost), Colors.YELLOW)
+            keep_partial()
+            self._record_crawl_result(callsign, False,
+                                      reason='session lost during {}'.format(lost))
 
         finally:
             # Disconnect
@@ -5954,13 +6075,19 @@ class NodeCrawler:
                     continue
                 # An empty result means "this crawl learned nothing", not
                 # "the previous value is now known to be wrong".
-                if value in (None, '', [], {}) and existing.get(key) not in (None, '', [], {}):
+                if value in (None, '', [], {}, 'Unknown') and existing.get(key) not in (None, '', [], {}):
                     continue
                 merged[key] = value
             for key in self._HISTORY_FIELDS:
                 if key in existing and key not in fresh:
                     merged[key] = existing[key]
         return merged
+
+    @staticmethod
+    def _is_other_station(fresh, existing):
+        """True if two records of one call sign are separate nodes."""
+        a, b = fresh.get('banner_ssid'), existing.get('banner_ssid')
+        return bool(a and b and a != b)
 
     def _apply_overrides(self, callsign, node):
         """Overlay sysop-entered facts. These outrank anything crawled."""
@@ -6070,6 +6197,7 @@ class NodeCrawler:
         """
         nodes_data = {}
         connections_data = []
+        crawled_keys = set()  # Records in the export that this run refreshed
         
         # Load existing data if merge mode
         if merge:
@@ -6091,8 +6219,10 @@ class NodeCrawler:
             if 'connections' in existing:
                 crawled_nodes = self.freshly_crawled
                 for conn in existing.get('connections', []):
-                    # Keep connection if neither endpoint was re-crawled
-                    if conn['from'] not in crawled_nodes and conn['to'] not in crawled_nodes:
+                    # A link is written only from its 'from' node's own ROUTES,
+                    # so only re-crawling that node replaces it. Re-crawling
+                    # the 'to' end says nothing about what 'from' reports.
+                    if _base_call(conn['from']) not in crawled_nodes:
                         connections_data.append(conn)
         
         # Add new connections from current crawl
@@ -6125,6 +6255,10 @@ class NodeCrawler:
                             if self.verbose:
                                 print("  Deduplicating: keeping {} over {}".format(existing_call, callsign))
                             existing_key = existing_call
+                        elif self._is_other_station(node_data, nodes_data[existing_call]):
+                            # Two nodes sharing one call sign (WD1O-14 and
+                            # WD1O-15), each named by its own prompt.
+                            continue
                         else:
                             # Both have SSID or both base - overwrite
                             existing_key = existing_call
@@ -6142,6 +6276,8 @@ class NodeCrawler:
             # data on the floor entirely, since self.nodes is keyed by base
             # call but nodemap.json keys remote nodes with their SSID.
             target_key = existing_key or callsign
+            if callsign in self.crawled_records:
+                crawled_keys.add(target_key)
             nodes_data[target_key] = self._merge_node_record(
                 target_key, node_data, nodes_data.get(target_key))
         
@@ -6256,6 +6392,7 @@ class NodeCrawler:
                         location[field] = fix[field]
                     else:
                         location.pop(field, None)
+            self._tidy_record(node)
             self._apply_overrides(callsign, node)
             self._apply_temporal_fields(callsign, node)
 
@@ -6284,7 +6421,10 @@ class NodeCrawler:
                 'total_nodes': len(nodes_data),
                 'total_connections': len(connections_data),
                 'mode': 'merge' if merge else 'overwrite',
-                'nodes_crawled_this_run': sorted(self.freshly_crawled),
+                'nodes_crawled_this_run': sorted(crawled_keys),
+                # Timestamps in this file are local time. This lets a reader
+                # in another time zone convert them.
+                'utc_offset_minutes': _utc_offset_minutes(),
                 'status_counts': status_counts,
                 'suspect_count': len(self.suspect_calls),
             }

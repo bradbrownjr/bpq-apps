@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Tests for nodemap.py. No radio, network or node needed.
+
+Run from the repo root:  python3 -m unittest discover -s utilities/tests
+"""
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time as real_time
+import types
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.modules.setdefault('telnetlib', types.ModuleType('telnetlib'))
+
+import nodemap  # noqa: E402
+
+PBBS_PROMPT = 'ENTER COMMAND:  B,J,K,L,R,S, or Help >'
+PBBS_HELP = ('B(ye)       PBBS WILL DISCONNECT\r\n'
+             'J(heard)    CALLSIGNS WITH DAYSTAMP\r\n' + PBBS_PROMPT)
+
+BPQ = {
+    '?': 'BURG:KS1R-15} BBS CHAT CONNECT BYE INFO NODES PORTS ROUTES USERS MHEARD\r\n',
+    'PORTS': 'BURG:KS1R-15} Ports\r\n  1 145.01 MHz @ 1200 Baud\r\n  9 Telnet Server\r\n',
+    'NODES': 'BURG:KS1R-15} Nodes\r\nBURG:KS1R-15  CMBWBK:KC1JMH-15\r\n',
+    'ROUTES': 'BURG:KS1R-15} Routes\r\n> 1 KC1JMH-15  200 4!\r\n',
+    'MHEARD 1': 'BURG:KS1R-15} Heard List for Port 1\r\nKC1JMH-15  00:00:00:03\r\n',
+    'INFO': 'BURG:KS1R-15} BPQ32 Node BURG - Phippsburg, ME  FN53CT\r\n',
+}
+
+
+class FakeClock(object):
+    """time, except sleep() moves the clock instead of waiting."""
+    offset = 0
+
+    def __getattr__(self, name):
+        return getattr(real_time, name)
+
+    def time(self):
+        return real_time.time() + FakeClock.offset
+
+    def sleep(self, seconds):
+        FakeClock.offset += seconds
+
+
+class FakeNode(object):
+    """Stands in for the telnet session to one node."""
+
+    def __init__(self, reply, dies_after=None):
+        self.reply = reply
+        self.dies_after = dies_after
+        self.sent = []
+        self.pending = b''
+
+    def write(self, data):
+        command = data.decode().strip()
+        if self.dies_after is not None and len(self.sent) >= self.dies_after:
+            raise EOFError
+        self.sent.append(command)
+        self.pending += self.reply(command).encode()
+
+    def read_very_eager(self):
+        data, self.pending = self.pending, b''
+        return data
+
+    def close(self):
+        pass
+
+
+def bpq(command):
+    return BPQ.get(command, '')
+
+
+class NodemapTest(unittest.TestCase):
+
+    def setUp(self):
+        self.real_time = nodemap.time
+        nodemap.time = FakeClock()
+        self.cwd = os.getcwd()
+        self.dir = tempfile.mkdtemp()
+        os.chdir(self.dir)
+        self.crawler = self.new_crawler()
+
+    def tearDown(self):
+        os.chdir(self.cwd)
+        shutil.rmtree(self.dir)
+        nodemap.time = self.real_time
+
+    def quiet(self, function, *args, **kwargs):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return function(*args, **kwargs)
+
+    def new_crawler(self):
+        crawler = self.quiet(nodemap.NodeCrawler, callsign='WS1EC', port=8010,
+                             resolve_locations=False)
+        crawler.callsign = 'WS1EC'
+        return crawler
+
+    def crawl(self, callsign, node, path=('KC1JMH',)):
+        self.crawler._connect_to_node = lambda _path: node
+        self.quiet(self.crawler.crawl_node, callsign, list(path))
+        return self.crawler.nodes.get(callsign)
+
+    def export(self, existing, fresh=None, connections=(), crawled=()):
+        """Merge a crawl result into an existing nodemap.json."""
+        existing.setdefault('connections', [])
+        with open('nodemap.json', 'w') as f:
+            json.dump(existing, f)
+        crawler = self.new_crawler()
+        self.quiet(crawler._load_history, existing['nodes'])
+        crawler.nodes = fresh or {}
+        crawler.connections = list(connections)
+        crawler.freshly_crawled = {c.split('-')[0] for c in crawled}
+        crawler.crawled_records = set(crawled)
+        self.quiet(crawler.export_json, 'nodemap.json', merge=True)
+        with open('nodemap.json') as f:
+            return json.load(f)
+
+
+class CrawlTest(NodemapTest):
+
+    def test_complete_crawl(self):
+        record = self.crawl('KS1R-15', FakeNode(bpq))
+        self.assertEqual([p['number'] for p in record['ports']], [1, 9])
+        self.assertEqual(record['type'], 'BPQ')
+        self.assertIn('BBS', record['applications'])
+        self.assertIs(record['partial'], False)
+        history = self.crawler.node_history['KS1R']
+        self.assertEqual((history['crawl_attempts'], history['crawl_successes']), (1, 1))
+        self.assertEqual([(c['from'], c['to']) for c in self.crawler.connections],
+                         [('KS1R-15', 'KC1JMH')])
+
+    def assertNotCrawled(self, call):
+        self.assertNotIn(call, self.crawler.freshly_crawled)
+        history = self.crawler.node_history[call]
+        self.assertEqual(history['crawl_attempts'], 1)
+        self.assertEqual(history.get('crawl_successes', 0), 0)
+        self.assertEqual(history['consecutive_failures'], 1)
+        self.assertIn(call, self.crawler.crawl_failures)
+
+    def test_link_dropped_at_once_is_a_failure(self):
+        self.assertIsNone(self.crawl('KS1R-15', FakeNode(bpq, dies_after=1)))
+        self.assertNotCrawled('KS1R')
+        self.assertNotIn('KS1R-15', self.crawler.visited)
+
+    def test_link_dropped_midway_keeps_what_was_read(self):
+        record = self.crawl('KS1R-15', FakeNode(bpq, dies_after=3))
+        self.assertIs(record['partial'], True)
+        self.assertEqual(len(record['ports']), 2)
+        self.assertNotCrawled('KS1R')
+
+    def test_disconnect_notice_is_not_info(self):
+        def reply(command):
+            return '*** Disconnected from Stream 1\r\n' if command == 'INFO' else bpq(command)
+        node = FakeNode(reply)
+        record = self.crawl('KS1R-15', node)
+        self.assertIs(record['partial'], True)
+        self.assertFalse(record.get('info'))
+        self.assertNotCrawled('KS1R')
+        # Nothing more is asked: it would be answered by some other node.
+        self.assertEqual(node.sent[-2:], ['INFO', 'BYE'])
+
+    def test_silent_node_is_a_failure(self):
+        self.assertIsNone(self.crawl('K1WJY-10', FakeNode(lambda command: '')))
+        self.assertNotCrawled('K1WJY')
+
+    def test_mailbox_has_no_applications(self):
+        record = self.crawl('WD1F-1', FakeNode(
+            lambda command: PBBS_HELP if command == '?' else PBBS_PROMPT))
+        self.assertEqual(record['type'], 'Mailbox')
+        self.assertEqual(record['applications'], [])
+        self.assertIn('WD1F', self.crawler.freshly_crawled)
+
+    def test_history_is_kept_per_base_call(self):
+        self.crawler._load_history({'K1WJY-10': {'last_seen': '2026-08-21 01:01:26'}})
+        self.crawler._record_crawl_result('K1WJY-10', True)
+        self.crawler.freshly_crawled.add('K1WJY')
+        record = {}
+        self.crawler._apply_temporal_fields('K1WJY-10', record)
+        self.assertEqual(record['crawl_successes'], 1)
+        self.assertEqual(record['status'], 'online')
+        self.assertTrue(record['last_crawled'])
+
+
+class PortTest(NodemapTest):
+
+    def check(self, description, port_type, frequency):
+        port = self.crawler._parse_ports('Ports\r\n  1 ' + description)[0]
+        self.assertEqual((port['port_type'], port['frequency']), (port_type, frequency), description)
+        self.assertEqual(port['is_rf'], port_type != 'ip', description)
+
+    def test_ports(self):
+        for description, port_type, frequency in (
+                ('145.01 MHz @ 1200 Baud', 'rf', 145.01),
+                ('433.300 MHz 1200 BAUD', 'rf', 433.3),
+                ('440 MHz 9600 baud', 'rf', 440.0),
+                ('2 MeterPort 144.990', 'rf', 144.99),
+                ('RF Port (Kantronics KPC-3 Plus)', 'rf', None),
+                ('145.010 MHz Dipole antenna', 'rf', 145.01),
+                ('145.010 MHz site equipment', 'rf', 145.01),
+                ('145.030 MHz VARA FM', 'rf', 145.03),
+                ('VARA FM', 'rf', None),
+                ('7.101 MHz packet', 'hf', 7.101),
+                ('14105 kHz USB', 'hf', 14.105),
+                ('7.101 VARA', 'hf', 7.101),
+                ('KPC firmware 9.1', 'rf', None),
+                ('40M AX25 300bps', 'hf', None),
+                ('40M IL2P', 'hf', None),
+                ('2M IL2P', 'rf', None),
+                ('40M VARA', 'hf', None),
+                ('Pactor Link', 'hf', None),
+                ('ARDOP', 'hf', None),
+                ('AX/IP/UDP', 'ip', None),
+                ('AXIP/AXUDP', 'ip', None),
+                ('AXIP', 'ip', None),
+                ('Telnet Server', 'ip', None),
+                ('SSH/Telnet', 'ip', None)):
+            self.check(description, port_type, frequency)
+
+
+class ExportTest(NodemapTest):
+
+    def test_recrawling_one_end_keeps_the_other_ends_link(self):
+        ports = [{'number': 1}]
+        data = self.export(
+            {'nodes': {'AB1KI-15': {'ports': ports}, 'KS1R-15': {'ports': ports}},
+             'connections': [{'from': 'AB1KI', 'to': 'KS1R', 'quality': 200},
+                             {'from': 'KS1R', 'to': 'AB1KI', 'quality': 100}]},
+            {'KS1R-15': {'ports': ports}},
+            [{'from': 'KS1R-15', 'to': 'AB1KI', 'quality': 150}], ['KS1R-15'])
+        links = {(c['from'], c['to']): c for c in data['connections']}
+        self.assertEqual(sorted(links), [('AB1KI', 'KS1R'), ('KS1R-15', 'AB1KI')])
+        self.assertEqual(links[('KS1R-15', 'AB1KI')]['quality'], 150)
+        self.assertFalse(any(c['asymmetric'] for c in links.values()))
+
+    def test_full_crawl_clears_partial(self):
+        data = self.export({'nodes': {'VE1BO': {'partial': True, 'ports': []}}},
+                           {'VE1BO': {'ports': [{'number': 1}], 'partial': False}}, (), ['VE1BO'])
+        self.assertIs(data['nodes']['VE1BO']['partial'], False)
+
+    def test_old_records_are_corrected_without_a_crawl(self):
+        data = self.export({'nodes': {
+            'WD1F-1': {'info': PBBS_PROMPT, 'type': 'BPQ', 'applications': ['WITH', 'DAYSTAMP']},
+            'W1LH-6': {'info': '*** Disconnected from Stream 1', 'type': 'BPQ'},
+            'AB1KI-15': {'info': 'BPQ32 AB1KI-15', 'type': 'BPQ', 'applications': ['BBS'],
+                         'ports': [{'number': 1}]}}})
+        nodes = data['nodes']
+        self.assertEqual((nodes['WD1F-1']['type'], nodes['WD1F-1']['applications']), ('Mailbox', []))
+        self.assertEqual(nodes['W1LH-6']['info'], '')
+        self.assertEqual(nodes['AB1KI-15']['applications'], ['BBS'])
+        self.assertEqual(nodes['AB1KI-15']['crawl_successes'], 1)
+
+    def test_two_nodes_sharing_a_call_stay_separate(self):
+        data = self.export(
+            {'nodes': {'WD1O-15': {'alias': 'KNXSTG', 'banner_ssid': 'WD1O-15'}}},
+            {'WD1O-14': {'alias': 'CMBWBK', 'banner_ssid': 'WD1O-14'}}, (), ['WD1O-14'])
+        self.assertEqual({k: v['alias'] for k, v in data['nodes'].items()},
+                         {'WD1O-15': 'KNXSTG', 'WD1O-14': 'CMBWBK'})
+        self.assertEqual(data['crawl_info']['nodes_crawled_this_run'], ['WD1O-14'])
+
+
+if __name__ == '__main__':
+    unittest.main()

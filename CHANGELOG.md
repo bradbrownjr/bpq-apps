@@ -7,6 +7,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
+- **utilities/nodemap.py 1.10.0**: a crawl only counts as successful once the
+  node has answered.
+  - A link that drops mid-crawl, or a node that connects and says nothing, is
+    now a failed crawl. It used to be saved as a complete one that found no
+    ports, and "*** Disconnected from Stream 1" could replace a node's INFO.
+  - TNC mailboxes (Kantronics PBBS, AEA PK-232) are recorded as `Mailbox`, not
+    BPQ, and the words in their help text are no longer listed as applications.
+    Records saved by older versions are corrected on the next export.
+  - Re-crawling one end of a link no longer deletes the other end's side of it.
+  - Attempt and success counts are kept for calls crawled with an SSID
+    (`-c K1WJY-10`), which used to stay stale after a good crawl.
+  - Ports: HF frequencies are recorded, `VARA FM` with a VHF/UHF frequency is
+    not HF, `40M AX25 300bps` is HF, and `Dipole` or `equipment` in a
+    description no longer makes it an internet port.
+  - `partial` clears after a full crawl.
+  - Two nodes sharing a call sign (WD1O-14, WD1O-15) keep separate records when
+    each was crawled. Routing still tracks one SSID per call sign.
+  - `nodes_crawled_this_run` lists each node with its SSID, and
+    `utc_offset_minutes` is new, so MEPN can date a crawl correctly.
+  - Tests: `python3 -m unittest discover -s utilities/tests`. No node needed.
 - **apps/antenna.py 1.9**: the Moxon calculator gave wrong dimensions (for
   example a 105 inch tip gap on 20m) from made-up percentage-of-wavelength
   coefficients. It now uses the published MoxGen equations (Cebik, W4RNL;
