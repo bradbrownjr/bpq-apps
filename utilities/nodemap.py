@@ -47,10 +47,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.10.1
+Version: 1.10.2
 """
 
-__version__ = '1.10.1'
+__version__ = '1.10.2'
 
 import sys
 import socket
@@ -1473,20 +1473,13 @@ class NodeCrawler:
 
         # BFS: (current_base, path_to_current)
         queue = deque()
-        queue.append((local_base, []))
+        known = dict(self.loaded_nodes)
+        known.update(self.nodes)
+        queue.append((self._hop_record(known, local_base, {}), []))
         visited = {local_base}
 
         while queue:
-            current, path = queue.popleft()
-
-            # Resolve to full SSID for node lookup
-            current_full = self.netrom_ssid_map.get(current, current)
-            # Check both current-session nodes and pre-loaded JSON nodes
-            current_info = (self.nodes.get(current_full)
-                            or self.nodes.get(current)
-                            or self.loaded_nodes.get(current_full)
-                            or self.loaded_nodes.get(current)
-                            or {})
+            current_info, path = queue.popleft()
             neighbors = current_info.get('neighbors', [])
 
             for neighbor in neighbors:
@@ -1507,7 +1500,7 @@ class NodeCrawler:
                     return path  # path = intermediates before target
 
                 # Continue BFS deeper
-                queue.append((neighbor_base, new_path))
+                queue.append((self._hop_record(known, neighbor_base, current_info), new_path))
 
         return None  # No alternate path found
 
@@ -2649,6 +2642,16 @@ class NodeCrawler:
                     return ssid
         return None
 
+    def _hop_record(self, nodes_data, base, previous):
+        """The record for `base` as seen from the hop before it.
+
+        For a call two nodes share, only the one `previous` links to will do:
+        WS1EC's WD1O is WD1O-14, which has none of WD1O-15's neighbors.
+        """
+        if base in self._shared_calls(nodes_data):
+            return nodes_data.get((previous.get('netrom_ssids') or {}).get(base)) or {}
+        return nodes_data.get(base) or nodes_data.get(self.netrom_ssid_map.get(base)) or {}
+
     def _build_link_graph(self, nodes_data):
         """Build a weighted adjacency map of the network, keyed by base call.
 
@@ -2660,8 +2663,16 @@ class NodeCrawler:
         made the old path search unable to see past the first hop.
         """
         graph = {}
+        shared = self._shared_calls(nodes_data)
+        local_ssids = {}
+        for callsign, node in nodes_data.items():
+            if _base_call(callsign) == _base_call(self.callsign):
+                local_ssids.update(node.get('netrom_ssids') or {})
         for callsign, node in nodes_data.items():
             source = _base_call(callsign)
+            # Two nodes on one call: use the one the local node links to.
+            if source in shared and local_ssids.get(source, callsign) != callsign:
+                continue
             edges = graph.setdefault(source, {})
 
             # ROUTES: an explicit, node-reported quality per neighbour.
@@ -5767,7 +5778,7 @@ class NodeCrawler:
                             len(self.netrom_ssid_map), len(self.route_ports)))
                     
                     # BFS to find shortest path
-                    queue = [(self.callsign, [])]
+                    queue = [(self.callsign, self._hop_record(nodes_data, self.callsign, {}), [])]
                     visited = {self.callsign}
                     found_path = False
                     forced_path = []
@@ -5777,23 +5788,7 @@ class NodeCrawler:
                         print("Available nodes in topology: {}".format(', '.join(sorted(nodes_data.keys()))))
                     
                     while queue and not found_path:
-                        current, path = queue.pop(0)
-                        current_info = nodes_data.get(current, {})
-                        if not current_info and '-' not in current:
-                            # 'neighbors' lists are recorded base-call-only
-                            # (see the loop below), but nodes_data keys a
-                            # remote node with its resolved SSID once
-                            # crawled (e.g. 'KC1JMH-15'). Without this, any
-                            # node reached via a neighbor list - which is
-                            # every node past the first hop - dead-ends here
-                            # with an empty record and the search silently
-                            # stops one hop short of anything real, exactly
-                            # what made a KY2D correction run report
-                            # "Cannot find path" despite KY2D being two
-                            # genuine, already-mapped hops away.
-                            current_ssid = self.netrom_ssid_map.get(current)
-                            if current_ssid:
-                                current_info = nodes_data.get(current_ssid, {})
+                        current, current_info, path = queue.pop(0)
                         neighbors = current_info.get('neighbors', [])
                         
                         if self.verbose and neighbors:
@@ -5815,16 +5810,7 @@ class NodeCrawler:
                                         print("Found {} as direct neighbor".format(target_base))
                                 break
                             
-                            # Try to look up neighbor by name, or by resolved SSID if it's a base call
-                            neighbor_info = nodes_data.get(neighbor, {})
-                            if not neighbor_info and '-' not in neighbor:
-                                # Neighbor is base call, try to resolve to SSID
-                                neighbor_ssid = self.netrom_ssid_map.get(neighbor)
-                                if neighbor_ssid:
-                                    neighbor_info = nodes_data.get(neighbor_ssid, {})
-                                    if self.verbose and neighbor_info:
-                                        print("    Resolved {} to {}".format(neighbor, neighbor_ssid))
-                            
+                            neighbor_info = self._hop_record(nodes_data, neighbor, current_info)
                             neighbor_neighbors = neighbor_info.get('neighbors', [])
                             if self.verbose and neighbor_neighbors:
                                 print("    {} has neighbors: {} (looking for {})".format(neighbor, neighbor_neighbors[:5] if len(neighbor_neighbors) > 5 else neighbor_neighbors, target_base))
@@ -5835,7 +5821,7 @@ class NodeCrawler:
                                     print("Found {} reachable via: {}".format(target_base, ' -> '.join(forced_path)))
                                 break
                             
-                            queue.append((neighbor, new_path))
+                            queue.append((neighbor, neighbor_info, new_path))
                     
                     if found_path:
                         # Queue the target with found path
@@ -6165,6 +6151,8 @@ class NodeCrawler:
         successes_by_base = {}
         for callsign, node in nodes_data.items():
             base = _base_call(callsign)
+            if status_by_base.get(base) in ('online', 'recent'):
+                continue  # Another node on this call is in good standing
             status_by_base[base] = node.get('status')
             successes_by_base[base] = node.get('crawl_successes', 0)
 

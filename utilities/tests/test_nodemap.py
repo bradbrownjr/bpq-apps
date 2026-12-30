@@ -290,6 +290,27 @@ class ExportTest(NodemapTest):
         self.assertEqual(self.crawler._shared_call_ssid('K1NYY', 'WD1O'), 'WD1O-15')
         self.assertIsNone(self.crawler._shared_call_ssid('WS1EC', 'KS1R'))
 
+    def test_routes_do_not_mix_two_nodes_sharing_a_call(self):
+        # Only WD1O-15 hears AB1KI, and WS1EC's WD1O is WD1O-14
+        nodes = {
+            'WS1EC': {'neighbors': ['WD1O'], 'netrom_ssids': {'WD1O': 'WD1O-14'}},
+            'WD1O-14': {'neighbors': ['N1QFY']}, 'WD1O-15': {'neighbors': ['AB1KI']},
+            'N1QFY-15': {'neighbors': ['AB1KI']}, 'AB1KI-15': {'neighbors': ['K1WJY']}, 'K1WJY-10': {}}
+        self.crawler.loaded_nodes = nodes
+        self.crawler._resolve_ssid_consensus(nodes)
+        route = ['WD1O', 'N1QFY', 'AB1KI']
+        self.assertEqual(self.crawler._find_alternate_path('K1WJY'), route)
+        self.assertEqual(self.crawler._find_path_to_node('K1WJY', nodes), route)
+        # And the -c route, up to the point where it would connect
+        with open('nodemap.json', 'w') as f:
+            json.dump({'nodes': nodes, 'connections': []}, f)
+        crawler = self.new_crawler()
+        crawler.cli_forced_ssids = {'K1WJY': 'K1WJY-10'}
+        tried = []
+        crawler._connect_to_node = lambda path: tried.append(path)
+        self.quiet(crawler.crawl_network, forced_target='K1WJY')
+        self.assertEqual(tried[0], route + ['K1WJY-10'])
+
     def test_old_record_filed_under_an_application_ssid_is_updated(self):
         data = self.export(
             {'nodes': {'W1DTX-4': {'alias': 'DTX'}}},

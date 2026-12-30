@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
-- **utilities/nodemap.py 1.10.1**: a crawl only counts as successful once the
+- **utilities/nodemap.py 1.10.2**: a crawl only counts as successful once the
   node has answered.
   - A link that drops mid-crawl, or a node that connects and says nothing, is
     now a failed crawl. It used to be saved as a complete one that found no
@@ -23,7 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     description no longer makes it an internet port.
   - `partial` clears after a full crawl.
   - Two nodes sharing a call sign (WD1O-14, WD1O-15) keep separate records,
-    dates and links, and a connect uses the SSID the previous hop links to. One
+    dates and links. Routes and connects use the one the previous hop links to. One
     run still crawls only one of the two.
   - `-c` tries another route when a hop fails. It never loaded the map it
     needed for that, so it always reported "all routes blocked".
