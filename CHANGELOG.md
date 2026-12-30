@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
-- **utilities/nodemap.py 1.10.0**: a crawl only counts as successful once the
+- **utilities/nodemap.py 1.10.1**: a crawl only counts as successful once the
   node has answered.
   - A link that drops mid-crawl, or a node that connects and says nothing, is
     now a failed crawl. It used to be saved as a complete one that found no
@@ -22,8 +22,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     not HF, `40M AX25 300bps` is HF, and `Dipole` or `equipment` in a
     description no longer makes it an internet port.
   - `partial` clears after a full crawl.
-  - Two nodes sharing a call sign (WD1O-14, WD1O-15) keep separate records when
-    each was crawled. Routing still tracks one SSID per call sign.
+  - Two nodes sharing a call sign (WD1O-14, WD1O-15) keep separate records,
+    dates and links, and a connect uses the SSID the previous hop links to. One
+    run still crawls only one of the two.
+  - `-c` tries another route when a hop fails. It never loaded the map it
+    needed for that, so it always reported "all routes blocked".
   - `nodes_crawled_this_run` lists each node with its SSID, and
     `utc_offset_minutes` is new, so MEPN can date a crawl correctly.
   - Tests: `python3 -m unittest discover -s utilities/tests`. No node needed.

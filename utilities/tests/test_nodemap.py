@@ -256,12 +256,45 @@ class ExportTest(NodemapTest):
         self.assertEqual(nodes['AB1KI-15']['crawl_successes'], 1)
 
     def test_two_nodes_sharing_a_call_stay_separate(self):
+        # Older records have no banner_ssid
+        for extra in ({'banner_ssid': 'WD1O-15'}, {}):
+            data = self.export(
+                {'nodes': {'WD1O-15': dict(alias='KNXSTG', **extra)}},
+                {'WD1O-14': {'alias': 'CMBWBK', 'banner_ssid': 'WD1O-14'}}, (), ['WD1O-14'])
+            self.assertEqual({k: v['alias'] for k, v in data['nodes'].items()},
+                             {'WD1O-15': 'KNXSTG', 'WD1O-14': 'CMBWBK'})
+            self.assertEqual(data['crawl_info']['nodes_crawled_this_run'], ['WD1O-14'])
+
+    def test_shared_call_keeps_each_nodes_links_and_dates(self):
         data = self.export(
-            {'nodes': {'WD1O-15': {'alias': 'KNXSTG', 'banner_ssid': 'WD1O-15'}}},
-            {'WD1O-14': {'alias': 'CMBWBK', 'banner_ssid': 'WD1O-14'}}, (), ['WD1O-14'])
-        self.assertEqual({k: v['alias'] for k, v in data['nodes'].items()},
-                         {'WD1O-15': 'KNXSTG', 'WD1O-14': 'CMBWBK'})
-        self.assertEqual(data['crawl_info']['nodes_crawled_this_run'], ['WD1O-14'])
+            {'nodes': {'WD1O-15': {'alias': 'KNXSTG', 'last_seen': '2026-08-21 01:00:00'}, 'K1NYY-15': {}},
+             'connections': [{'from': 'WD1O', 'to': 'K1NYY', 'quality': 200}]},
+            # A crawl files its first WD1O under the bare call
+            {'WD1O': {'alias': 'CMBWBK', 'banner_ssid': 'WD1O-14'}},
+            [{'from': 'WD1O', 'to': 'WS1EC', 'quality': 200}], ['WD1O'])
+        self.assertEqual({(c['from'], c['to']) for c in data['connections']},
+                         {('WD1O-15', 'K1NYY'), ('WD1O-14', 'WS1EC')})
+        old, new = data['nodes']['WD1O-15'], data['nodes']['WD1O-14']
+        self.assertEqual((old['alias'], old['last_seen'], old['status']),
+                         ('KNXSTG', '2026-08-21 01:00:00', 'stale'))
+        self.assertFalse(old.get('last_crawled'))
+        self.assertEqual(new['status'], 'online')
+
+    def test_shared_call_dials_the_node_the_current_hop_links_to(self):
+        self.crawler.loaded_nodes = {
+            'WD1O-14': {}, 'WD1O-15': {}, 'KS1R-15': {},
+            'WS1EC': {'netrom_ssids': {'WD1O': 'WD1O-14', 'KS1R': 'KS1R-15'},
+                      'direct_routes': {'WD1O': {}, 'KS1R': {}}},
+            'K1NYY-15': {'netrom_ssids': {'WD1O': 'WD1O-15'}, 'direct_routes': {'WD1O': {}}}}
+        self.assertEqual(self.crawler._shared_call_ssid('WS1EC', 'WD1O'), 'WD1O-14')
+        self.assertEqual(self.crawler._shared_call_ssid('K1NYY', 'WD1O'), 'WD1O-15')
+        self.assertIsNone(self.crawler._shared_call_ssid('WS1EC', 'KS1R'))
+
+    def test_old_record_filed_under_an_application_ssid_is_updated(self):
+        data = self.export(
+            {'nodes': {'W1DTX-4': {'alias': 'DTX'}}},
+            {'W1DTX-7': {'alias': 'DTX', 'banner_ssid': 'W1DTX-7'}}, (), ['W1DTX-7'])
+        self.assertEqual(list(data['nodes']), ['W1DTX-4'])
 
 
 if __name__ == '__main__':

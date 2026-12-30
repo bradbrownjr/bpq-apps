@@ -47,10 +47,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.10.0
+Version: 1.10.1
 """
 
-__version__ = '1.10.0'
+__version__ = '1.10.1'
 
 import sys
 import socket
@@ -1693,7 +1693,9 @@ class NodeCrawler:
                 if not port_num:
                     port_num = self.route_ports.get(lookup_call)  # Fallback to local node's map
                 # CLI-forced SSIDs always take precedence over discovered SSIDs
-                full_callsign = self.cli_forced_ssids.get(lookup_call) or self.netrom_ssid_map.get(lookup_call, callsign)
+                full_callsign = (self.cli_forced_ssids.get(lookup_call)
+                                 or self._shared_call_ssid(current_node_base, lookup_call)
+                                 or self.netrom_ssid_map.get(lookup_call, callsign))
                 
                 # Prefer direct port connection (C PORT CALL-SSID) at every hop when port and SSID
                 # are known. This works at any connected BPQ node, not just from localhost.
@@ -2632,6 +2634,21 @@ class NodeCrawler:
             colored_print("Warning: Could not load {}: {}".format(filename, e), Colors.YELLOW)
             return None
     
+    def _shared_call_ssid(self, current_base, base):
+        """Which node the current hop means by a call sign two nodes share.
+
+        netrom_ssid_map holds one SSID per call, so it can name the other
+        node. The current hop's own ROUTES says which one it links to.
+        """
+        if base not in self._shared_calls(set(self.nodes) | set(self.loaded_nodes)):
+            return None
+        for records in (self.nodes, self.loaded_nodes):
+            for key, node in records.items():
+                ssid = (node.get('netrom_ssids') or {}).get(base)
+                if _base_call(key) == current_base and ssid and base in (node.get('direct_routes') or {}):
+                    return ssid
+        return None
+
     def _build_link_graph(self, nodes_data):
         """Build a weighted adjacency map of the network, keyed by base call.
 
@@ -5710,6 +5727,7 @@ class NodeCrawler:
                     
                     # Use the same BFS path-finding logic from start_node handling
                     nodes_data = existing.get('nodes', {}) if existing else {}
+                    self.loaded_nodes = nodes_data  # For _find_alternate_path()
                     if not nodes_data:
                         colored_print("Error: No topology data available for path finding", Colors.RED)
                         colored_print("Run a full crawl first to build network map", Colors.YELLOW)
@@ -6084,10 +6102,26 @@ class NodeCrawler:
         return merged
 
     @staticmethod
-    def _is_other_station(fresh, existing):
+    def _shared_calls(nodes_data):
+        """Base calls that more than one node in the map uses."""
+        seen, shared = set(), set()
+        for key in nodes_data:
+            base = _base_call(key)
+            (shared if base in seen else seen).add(base)
+        return shared
+
+    @staticmethod
+    def _is_other_station(fresh, existing, existing_key):
         """True if two records of one call sign are separate nodes."""
         a, b = fresh.get('banner_ssid'), existing.get('banner_ssid')
-        return bool(a and b and a != b)
+        if a and b:
+            return a != b
+        # Records saved before 'banner_ssid' existed: go by the SSID they are
+        # filed under, but only if the node name differs too. That SSID was
+        # sometimes one of the node's applications.
+        names = fresh.get('alias'), existing.get('alias')
+        return bool(a and '-' in existing_key and a != existing_key
+                    and all(names) and names[0] != names[1])
 
     def _apply_overrides(self, callsign, node):
         """Overlay sysop-entered facts. These outrank anything crawled."""
@@ -6141,6 +6175,7 @@ class NodeCrawler:
         seen_pairs = set()
         result = []
         fresh_keys = {self._connection_key(c) for c in self.connections}
+        shared = self._shared_calls(nodes_data)
 
         for conn in connections:
             from_call, to_call = _base_call(conn.get('from')), _base_call(conn.get('to'))
@@ -6153,9 +6188,10 @@ class NodeCrawler:
                 continue
 
             key = '{}>{}'.format(from_call, to_call)
-            if key in seen_pairs:
+            pair = (conn.get('from') if from_call in shared else from_call, to_call)
+            if pair in seen_pairs:
                 continue
-            seen_pairs.add(key)
+            seen_pairs.add(pair)
 
             history = self.connection_history.get(key, {})
             record = dict(conn)
@@ -6197,6 +6233,7 @@ class NodeCrawler:
         """
         nodes_data = {}
         connections_data = []
+        old_connections = []
         crawled_keys = set()  # Records in the export that this run refreshed
         
         # Load existing data if merge mode
@@ -6216,17 +6253,15 @@ class NodeCrawler:
             # actually re-crawled, with no fresh entry appended to replace it - the old
             # connection just vanishes, silently, and stays gone on every later merge too
             # since there's now nothing left in nodemap.json to carry forward.
+            #
+            # A link is written only from its 'from' node's own ROUTES, so only
+            # re-crawling that node replaces it. Re-crawling the 'to' end says
+            # nothing about what 'from' reports.
             if 'connections' in existing:
-                crawled_nodes = self.freshly_crawled
-                for conn in existing.get('connections', []):
-                    # A link is written only from its 'from' node's own ROUTES,
-                    # so only re-crawling that node replaces it. Re-crawling
-                    # the 'to' end says nothing about what 'from' reports.
-                    if _base_call(conn['from']) not in crawled_nodes:
-                        connections_data.append(conn)
-        
-        # Add new connections from current crawl
-        connections_data.extend(self.connections)
+                old_connections = existing.get('connections', [])
+        old_keys = {}
+        for key in nodes_data:
+            old_keys.setdefault(_base_call(key), []).append(key)
         
         # Deduplicate nodes before merge: check if base callsign exists with different SSID
         # If N1QFY exists and we're adding N1QFY-15 (or vice versa), merge to SSID version
@@ -6235,7 +6270,16 @@ class NodeCrawler:
             
             # Check if a different SSID variant already exists
             existing_key = None
-            if callsign in nodes_data:
+            own_key = node_data.get('banner_ssid') if callsign in self.crawled_records else None
+            siblings = [k for k in nodes_data if _base_call(k) == _base_call(callsign)]
+            if own_key in siblings:
+                existing_key = own_key
+            elif own_key and siblings and all(
+                    self._is_other_station(node_data, nodes_data[k], k) for k in siblings):
+                # Two nodes sharing one call sign (WD1O-14 and WD1O-15), told
+                # apart by their own prompts. File this one under its own.
+                existing_key = own_key
+            elif callsign in nodes_data:
                 # Exact match - will overwrite
                 existing_key = callsign
             else:
@@ -6255,10 +6299,6 @@ class NodeCrawler:
                             if self.verbose:
                                 print("  Deduplicating: keeping {} over {}".format(existing_call, callsign))
                             existing_key = existing_call
-                        elif self._is_other_station(node_data, nodes_data[existing_call]):
-                            # Two nodes sharing one call sign (WD1O-14 and
-                            # WD1O-15), each named by its own prompt.
-                            continue
                         else:
                             # Both have SSID or both base - overwrite
                             existing_key = existing_call
@@ -6281,6 +6321,28 @@ class NodeCrawler:
             nodes_data[target_key] = self._merge_node_record(
                 target_key, node_data, nodes_data.get(target_key))
         
+        # Links name a node by bare call sign. Where two nodes share one, name
+        # the exact node, so each keeps its own links.
+        shared = self._shared_calls(nodes_data)
+        crawled_key_by_base = {_base_call(k): k for k in crawled_keys}
+        for conn in old_connections:
+            base = _base_call(conn['from'])
+            if base not in shared:
+                if base not in self.freshly_crawled:
+                    connections_data.append(conn)
+                continue
+            if conn['from'] not in nodes_data and len(old_keys.get(base, [])) == 1:
+                conn = dict(conn)
+                conn['from'] = old_keys[base][0]
+            if conn['from'] not in crawled_keys:
+                connections_data.append(conn)
+        for conn in self.connections:
+            base = _base_call(conn['from'])
+            if base in shared and base in crawled_key_by_base:
+                conn = dict(conn)
+                conn['from'] = crawled_key_by_base[base]
+            connections_data.append(conn)
+
         # Convert intermittent_links keys to strings for JSON serialization
         intermittent_serialized = {}
         for (from_call, to_call), attempts in self.intermittent_links.items():
@@ -6394,7 +6456,17 @@ class NodeCrawler:
                         location.pop(field, None)
             self._tidy_record(node)
             self._apply_overrides(callsign, node)
-            self._apply_temporal_fields(callsign, node)
+            if _base_call(callsign) in shared and callsign not in crawled_keys:
+                # History is kept per call sign, so it may be the other node's.
+                # This record's own dates are the ones to trust.
+                age = self._days_since(node.get('last_seen'))
+                if age is None:
+                    node['status'] = 'unknown'
+                else:
+                    node['days_since_seen'] = round(age, 2)
+                    node['status'] = 'stale' if age > self.STALE_AFTER_DAYS else 'recent'
+            else:
+                self._apply_temporal_fields(callsign, node)
 
         connections_data = self._annotate_connections(connections_data, nodes_data)
 
