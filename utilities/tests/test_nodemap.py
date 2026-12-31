@@ -135,12 +135,13 @@ class CrawlTest(NodemapTest):
         self.assertEqual([(c['from'], c['to']) for c in self.crawler.connections],
                          [('KS1R-15', 'KC1JMH')])
 
-    def assertNotCrawled(self, call):
+    def assertNotCrawled(self, call, answered=False):
         self.assertNotIn(call, self.crawler.freshly_crawled)
         history = self.crawler.node_history[call]
         self.assertEqual(history['crawl_attempts'], 1)
         self.assertEqual(history.get('crawl_successes', 0), 0)
-        self.assertEqual(history['consecutive_failures'], 1)
+        self.assertEqual(history['consecutive_failures'], 0 if answered else 1)
+        self.assertEqual(self.crawler._node_status(call, {}), 'online' if answered else 'unreachable')
         self.assertIn(call, self.crawler.crawl_failures)
 
     def test_link_dropped_at_once_is_a_failure(self):
@@ -152,7 +153,7 @@ class CrawlTest(NodemapTest):
         record = self.crawl('KS1R-15', FakeNode(bpq, dies_after=3))
         self.assertIs(record['partial'], True)
         self.assertEqual(len(record['ports']), 2)
-        self.assertNotCrawled('KS1R')
+        self.assertNotCrawled('KS1R', answered=True)
 
     def test_disconnect_notice_is_not_info(self):
         def reply(command):
@@ -161,7 +162,7 @@ class CrawlTest(NodemapTest):
         record = self.crawl('KS1R-15', node)
         self.assertIs(record['partial'], True)
         self.assertFalse(record.get('info'))
-        self.assertNotCrawled('KS1R')
+        self.assertNotCrawled('KS1R', answered=True)
         # Nothing more is asked: it would be answered by some other node.
         self.assertEqual(node.sent[-2:], ['INFO', 'BYE'])
 
@@ -223,6 +224,10 @@ class LateReplyTest(NodemapTest):
         node = SlowNode(bpq, lambda command: 70)
         self.assertCompleteCrawl(self.crawl('KS1R-15', node))
         self.assertEqual(node.sent.count('?'), 1)
+
+    def test_long_silence_before_one_reply(self):
+        node = SlowNode(bpq, lambda command: 400 if command == 'ROUTES' else 5)
+        self.assertCompleteCrawl(self.crawl('KS1R-15', node))
 
     def test_welcome_text_is_not_the_reply_to_the_first_command(self):
         node = SlowNode(bpq, lambda command: 40,

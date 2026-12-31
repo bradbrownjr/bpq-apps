@@ -47,10 +47,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.11.2
+Version: 1.11.3
 """
 
-__version__ = '1.11.2'
+__version__ = '1.11.3'
 
 import sys
 import socket
@@ -1283,6 +1283,7 @@ class NodeCrawler:
         self.node_history = {}       # callsign -> preserved temporal fields
         self.connection_history = {} # "FROM>TO" -> {first_seen, last_seen, count}
         self.crawl_failures = {}     # base call -> reason this run
+        self.answered = set()        # base calls that replied, though not to everything
         self.location_fixes = {}     # callsign -> corrected city/state
                                      # (export_json re-reads the file, so a
                                      #  scrub has to be replayed there)
@@ -2329,12 +2330,17 @@ class NodeCrawler:
             start_time = time.time()
             last_growth = start_time
             sent_at = len(stream.text) if stream else 0
+            told = False
 
             while True:
                 elapsed = time.time() - start_time
                 limit = patience if stream and stream.is_bpq and patience else timeout
                 if elapsed >= limit:
                     break
+                if elapsed >= timeout and not told:
+                    told = True
+                    print("  Slow reply to {} - waiting up to {} more minutes".format(
+                        command, int((limit - elapsed) // 60) + 1))
 
                 chunk = tn.read_very_eager()
                 if chunk:
@@ -3973,8 +3979,11 @@ class NodeCrawler:
         for key, record in (self.loaded_connection_history or {}).items():
             self.connection_history[key] = record
 
-    def _record_crawl_result(self, callsign, success, reason=None):
-        """Update attempt/success counters for one node."""
+    def _record_crawl_result(self, callsign, success, reason=None, answered=False):
+        """Update attempt/success counters for one node.
+
+        answered: the crawl was cut short, but the node did reply, so it is up.
+        """
         history = self.node_history.setdefault(_base_call(callsign), {})
         history['crawl_attempts'] = history.get('crawl_attempts', 0) + 1
         if success:
@@ -3984,7 +3993,12 @@ class NodeCrawler:
             history['last_seen'] = _now()
             history.setdefault('first_seen', _now())
         else:
-            history['consecutive_failures'] = history.get('consecutive_failures', 0) + 1
+            if answered:
+                self.answered.add(_base_call(callsign))
+                history['consecutive_failures'] = 0
+                history['last_seen'] = _now()
+            else:
+                history['consecutive_failures'] = history.get('consecutive_failures', 0) + 1
             if reason:
                 self.crawl_failures[_base_call(callsign)] = reason
 
@@ -4000,7 +4014,7 @@ class NodeCrawler:
         history = self.node_history.get(base, {})
         failures = history.get('consecutive_failures', 0)
 
-        if base in self.freshly_crawled:
+        if base in self.freshly_crawled or base in self.answered:
             return 'online'
 
         heard = self.last_heard.get(base)
@@ -4292,8 +4306,8 @@ class NodeCrawler:
                 if time.time() > operation_deadline:
                     colored_print("  Operation timeout for {} ({} hops)".format(callsign, hop_count), Colors.YELLOW)
                     kept = keep_partial()
-                    self._record_crawl_result(callsign, kept,
-                                              reason=None if kept else 'timed out with no reply')
+                    self._record_crawl_result(callsign, False, answered=kept,
+                                              reason='ran out of time' if kept else 'timed out with no reply')
                     return True
                 return False
 
@@ -4308,7 +4322,11 @@ class NodeCrawler:
                     reply = stream.reply_to(command, len(stream.text))
                     if reply:
                         return reply
-                patience = max(cmd_timeout, min(cmd_timeout * 3, operation_deadline - time.time()))
+                # Replies come in order over a link that retries, so a late one
+                # is worth waiting for as long as this node has time left:
+                # K1LX-15 has gone quiet for over 3 minutes and then answered.
+                # If the link gives up, BPQ says so and that ends the wait.
+                patience = max(cmd_timeout, operation_deadline - time.time())
                 reply = self._send_command(tn, command, timeout=cmd_timeout,
                                            stream=stream, patience=patience, **kwargs)
                 if self.session_lost or reply is None:
@@ -5070,8 +5088,8 @@ class NodeCrawler:
 
         except SessionLost as lost:
             colored_print("  Lost {} during {} - not counted as crawled".format(callsign, lost), Colors.YELLOW)
-            keep_partial()
-            self._record_crawl_result(callsign, False,
+            kept = keep_partial()
+            self._record_crawl_result(callsign, False, answered=kept,
                                       reason='session lost during {}'.format(lost))
 
         finally:

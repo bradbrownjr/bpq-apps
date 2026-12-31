@@ -7,15 +7,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
-- **utilities/nodemap.py 1.11.2**: a crawl only counts as successful once the
+- **utilities/nodemap.py 1.11.3**: a crawl only counts as successful once the
   node has answered.
   - A link that drops mid-crawl, or a node that connects and says nothing, is
     now a failed crawl. It used to be saved as a complete one that found no
     ports, and "*** Disconnected from Stream 1" could replace a node's INFO.
   - A late reply is matched to the command it answers. It used to be taken as
     the answer to the next command, so a heard list could be saved as a node's
-    applications and its ROUTES lost. A reply that never comes makes the crawl
-    partial. Records already saved that way are corrected on the next export.
+    applications and its ROUTES lost. A slow reply is waited for as long as the
+    node has crawl time left. One that never comes makes the crawl partial, and
+    the node still counts as online. Records already saved that way are corrected on the next export.
   - TNC mailboxes (Kantronics PBBS, AEA PK-232) are recorded as `Mailbox`, not
     BPQ, and the words in their help text are no longer listed as applications.
     Records saved by older versions are corrected on the next export.
