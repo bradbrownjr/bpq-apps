@@ -707,6 +707,8 @@ class FakeSession(object):
             self.back = self.at if stay else None
             if to is None:
                 return
+            if callable(to):
+                return to(self)
             if to in self.network.nodes:
                 self.pending += '{}Connected to {}\r\n'.format(prompt, to)
                 self.at = to
@@ -1085,12 +1087,16 @@ class LinkTest(NodemapTest):
         self.assertNotIn('KS1R', self.quiet_paths(nodes, 'AB1KI'))
         self.assertEqual(self.crawler._find_path_to_node('AB1KI', nodes), ['N1QFY'])
 
-    def link_test_run(self, limit=None):
+    def link_test_run(self, limit=None, links=None, change=None):
         nodes = self.path_map()
+        if change:
+            change(nodes)
+        links = dict(links or {})
+        links.setdefault(('WS1EC-15', 'C 1 KS1R-15'), 'KS1R-15')
+        links.setdefault(('KS1R-15', 'C 1 AB1KI-15'), 'AB1KI-15')
         network = FakeNetwork(
             {call: bpq_node(call, heard='W1ZE-1  {}\r\n'.format(self.FRESH)) for call in nodes},
-            {('WS1EC-15', 'C 1 KS1R-15'): 'KS1R-15', ('KS1R-15', 'C 1 AB1KI-15'): 'AB1KI-15',
-             ('AB1KI-15', 'C 1 K1WJY-15'): None})
+            links)
         with open('nodemap.json', 'w') as f:
             json.dump({'nodes': nodes, 'connections': [], 'note': 'kept'}, f)
         crawler = self.new_crawler()
@@ -1113,6 +1119,53 @@ class LinkTest(NodemapTest):
             ('WS1EC-15', 'C 1 !KS1R-15 S'), ('WS1EC-15', 'C 1 !N1QFY-15 S')])
         self.assertNotIn('KB1TAE', json.dumps(network.log))         # internet, not asked for
         self.assertEqual(network.logins, 1)
+
+    def test_connection_lost_during_a_test(self):
+        # W1EMA-15, 2026-12-31: the link dropped, and the next write crashed
+        def drop(_session):
+            raise ConnectionResetError(104, 'Connection reset by peer')
+        result, network, tests = self.link_test_run(links={('KS1R-15', 'C 1 AB1KI-15'): drop})
+        self.assertNotIn('KS1R>AB1KI', tests)               # says nothing about the link
+        self.assertEqual(set(tests['WS1EC>KS1R']), {True})
+        self.assertIn('N1QFY', json.dumps(network.log))
+
+    def test_silence_is_not_a_failed_link(self):
+        _, _, tests = self.link_test_run(links={('AB1KI-15', 'C 1 K1WJY-15'): None})
+        self.assertNotIn('AB1KI>K1WJY', tests)
+
+    def test_node_we_came_through_is_not_called(self):
+        # Which ones got no answer on 2026-12-31, and which one worked
+        reuses = self.crawler._reuses_our_link
+        self.assertTrue(reuses(['WD1O', 'KS1R-15'], 'WD1O-14'))
+        self.assertTrue(reuses(['WD1O', 'N1QFY-15'], 'WD1O-14'))
+        self.assertTrue(reuses(['WD1O', 'K1LX', 'KX1EMA-15'], 'K1LX-15'))
+        self.assertTrue(reuses(['WD1O', 'K1LX', 'N1REX-15'], 'K1LX-15'))
+        self.assertFalse(reuses(['WD1O', 'K1LX', 'N1REX-15'], 'WD1O-14'))
+        self.assertFalse(reuses(['WD1O'], 'WS1EC-15'))
+
+        def back(nodes):
+            nodes['AB1KI-15']['link_stats']['KS1R'] = [{'call': 'KS1R-15', 'port': 1, 'quality': 200, 'up': True}]
+        _, network, tests = self.link_test_run(change=back)
+        self.assertNotIn('AB1KI>KS1R', tests)
+        self.assertNotIn('KS1R-15 S', json.dumps([c for at, c in network.log if at == 'AB1KI-15']))
+
+    def test_node_that_answered_a_test_is_not_down(self):
+        nodes = self.path_map()
+        nodes['KS1R-15']['status'] = 'offline'
+        self.crawler.previous_crawl_time = '2026-12-31 00:09:20'
+        self.crawler.link_tests['WS1EC>KS1R'] = [{'at': '2026-12-31 00:47:46', 'port': 1, 'ok': True}]
+        self.assertNotIn('offline', self.quiet_paths(nodes, 'KS1R'))
+        self.crawler.previous_crawl_time = '2026-12-31 09:00:00'
+        self.assertIn('offline', self.quiet_paths(nodes, 'KS1R'))
+
+    def test_internet_link_is_not_held_to_its_port(self):
+        saved = self.path_map()
+        saved['KB1TAE-15'].update(info='x')
+        nodes = {'WS1EC-15': bpq_node('WS1EC-15'), 'KB1TAE-15': bpq_node('KB1TAE-15')}
+        crawler, network = self.run_network(
+            nodes, {('WS1EC-15', 'C 8 KB1TAE-15'): 'KB1TAE-15'}, saved, target='KB1TAE-15')
+        self.assertEqual(self.dials(network), [('WS1EC-15', 'C 8 KB1TAE-15')])
+        self.assertIn('C 8 KB1TAE-15 ', self.quiet_paths(self.path_map(), 'KB1TAE'))
 
     def test_link_tests_can_be_limited(self):
         result, network, tests = self.link_test_run(limit=1)

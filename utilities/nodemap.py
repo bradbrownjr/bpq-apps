@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.14.0
+Version: 1.14.1
 """
 
-__version__ = '1.14.0'
+__version__ = '1.14.1'
 
 import sys
 import contextlib
@@ -1911,6 +1911,7 @@ class NodeCrawler:
                 return 'skipped'
 
         commands = []
+        force = ''
         if via:
             commands.append('C {} {} V {}'.format(port, ssid, ' '.join(digis)))
         elif not numbered:
@@ -1922,15 +1923,18 @@ class NodeCrawler:
             # BPQ takes its own route to a node it knows, whatever port is
             # given: "C 1 W1BKW-15" went over the internet. A "!" keeps it to
             # that port (G8BPQ Node Commands, "Force L2 connect to Node").
-            force = '!' if kind == 'BPQ' else ''
+            # Not over the internet: AXIP only delivers to the calls in its MAP
+            # lines, so the answer to ours is dropped (bpqaxip.c).
+            force = '!' if kind == 'BPQ' and self._port_type(here, port) != 'ip' else ''
             commands.append('C {} {}{}'.format(port, force, ssid))
             for other in known_ports:
                 if other and other != port:
-                    commands.append('C {} {}{}'.format(other, force, ssid))
+                    held = force if self._port_type(here, other) != 'ip' else ''
+                    commands.append('C {} {}{}'.format(other, held, ssid))
                     break
         elif port == 0:
             commands.append('C {}'.format(ssid))        # a node with no port numbers
-        if numbered and not via and (alias or (port and kind == 'BPQ')):
+        if numbered and not via and (alias or (port and force)):
             commands.append('C {}'.format(alias or ssid))       # by its own route
         if not commands:
             print("  No port on record from {} to {} - asking {}".format(here, base, here))
@@ -1948,7 +1952,9 @@ class NodeCrawler:
             if '!' in command and self.refusal == 'invalid':
                 commands.insert(0, command.replace('!', ''))    # BPQ too old for it
         if state == 'connected':
-            if i == len(path) - 1 and self._hop_kind(base) != 'BPQ':
+            reached = self._hop_kind(base)
+            # KC1UIX-3 did not answer a connect sent before its greeting was out
+            if reached == 'JNOS' or (i == len(path) - 1 and reached != 'BPQ'):
                 self.greeting = self._hear_out(tn, self.greeting)
             else:
                 self.greeting = ''
@@ -1964,13 +1970,14 @@ class NodeCrawler:
         self.refusal = ''
         state = self._await_connect(tn, base, alias, kind, self._calculate_connection_timeout(hops))
         # Only a connect held to one port says anything about that link. A
-        # port closed to users ("Sorry, ...") or a busy node does not.
+        # port closed to users ("Sorry, ...") or a busy node does not. Nor does
+        # silence: a node says when it fails, so silence means we lost the node.
         words = command.split()
         if len(words) > 2 and ('!' in command or ' V ' in command or kind == 'JNOS'):
             port = words[1]
             if state == 'connected':
                 self._note_link(here, base, port, True)
-            elif state == 'timeout' or self.refusal == 'failure with':
+            elif self.refusal == 'failure with':
                 self._note_link(here, base, port, False)
         return state
 
@@ -1986,6 +1993,14 @@ class NodeCrawler:
 
     MAX_LINK_TESTS = 20
 
+    def _port_type(self, base, number):
+        for key, node in self._known_nodes().items():
+            if _base_call(key) == base:
+                for port in node.get('ports') or []:
+                    if port.get('number') == number:
+                        return port.get('port_type')
+        return None
+
     def _jnos_port_number(self, base, name):
         for key, node in self._known_nodes().items():
             if _base_call(key) == base:
@@ -1998,7 +2013,7 @@ class NodeCrawler:
         for key, node in self._known_nodes().items():
             if _base_call(key) == base:
                 for port in node.get('ports') or []:
-                    if port.get('number') == number and port.get('is_rf'):
+                    if port.get('number') == number:
                         return port['description'].split(':')[0]
         return None
 
@@ -2930,6 +2945,15 @@ class NodeCrawler:
                                           path + [(here, to, usable[0])]))
         return None
 
+    def _is_down(self, key, node):
+        """Whether a node was down when last tried, crawled or link-tested."""
+        if node.get('status') not in ('offline', 'unreachable'):
+            return False
+        # Newer than the map's verdict: the crawl's results have their own dates
+        ending = '>' + _base_call(key)
+        return not any(test.get('ok') and (test.get('at') or '') > (self.previous_crawl_time or '')
+                       for link, tests in self.link_tests.items() if link.endswith(ending) for test in tests)
+
     def _own_key(self, nodes_data):
         base = _base_call(self.callsign or '')
         return self.own_ssid if self.own_ssid in nodes_data else self._reachable_key(nodes_data, base)
@@ -2945,7 +2969,7 @@ class NodeCrawler:
                          if p.get('number') == option['port']]
                 command = 'C {} {}'.format(names[0], call) if names else command
             else:
-                force = '!' if software == 'BPQ' and not option['digis'] else ''
+                force = '!' if software == 'BPQ' and not option['digis'] and option['type'] != 'ip' else ''
                 command = 'C {} {}{}'.format(option['port'], force, call)
         if option['digis']:
             command += ' V ' + ' '.join(reversed(option['digis']))
@@ -2970,7 +2994,7 @@ class NodeCrawler:
         if start is None:
             return None
         table = self._link_table(nodes_data)
-        offline = {k for k, n in nodes_data.items() if n.get('status') in ('offline', 'unreachable')}
+        offline = {k for k, n in nodes_data.items() if self._is_down(k, n)}
         renamed = self._renamed_calls(nodes_data)
         goals = sorted(k for k in nodes_data if k != start and _base_call(k) not in renamed
                        and (target is None or self._same_station(target, k)))
@@ -3036,10 +3060,11 @@ class NodeCrawler:
         """Links to test, as {from: [(to, option)]}: radio links between known
         nodes with no result in LINK_TEST_DAYS days."""
         wanted = {}
-        modes = {'rf': 'crawl', 'hf': self.hf_mode, 'ip': self.ip_mode}
+        # Internet links can't be held to one port, see _hop
+        modes = {'rf': 'crawl', 'hf': self.hf_mode}
         for here, links in self._link_table(nodes_data).items():
             node = nodes_data.get(here) or {}
-            if (node.get('type') != 'BPQ' or node.get('status') in ('offline', 'unreachable')
+            if (node.get('type') != 'BPQ' or self._is_down(here, node)
                     or here != self._reachable_key(nodes_data, _base_call(here))):
                 continue
             for to, options in links.items():
@@ -3074,6 +3099,7 @@ class NodeCrawler:
             total, self.LINK_TEST_DAYS, ', testing up to {}'.format(limit) if limit and limit < total else ''))
         left = min(limit or total, total)
         worked = failed = 0
+        drops = {}
         try:
             while wanted and left > 0:
                 # The nearest node first: the way there gets tested as well
@@ -3090,18 +3116,24 @@ class NodeCrawler:
                 self.last_failed_link = self.skip_reason = None
                 tn = self._connect_to_node(near[here])
                 if tn is None:
-                    if self.last_failed_link is None or self.last_failed_link in self.failed_links:
+                    link = self.last_failed_link
+                    drops[link] = drops.get(link, 0) + 1
+                    if link is None or link in self.failed_links:
                         del wanted[here]
-                    else:
-                        self.failed_links.add(self.last_failed_link)
+                    elif link not in self.good_links or drops[link] > 1:
+                        self.failed_links.add(link)     # else it gets a second try
                     self._save_link_tests(filename)
                     continue
+                lost = 0
                 # Best link first, so a short run covers the ones that matter
                 for to, option in sorted(wanted.pop(here), key=lambda w: (-w[1]['score'], w[0], w[1]['port'])):
                     if left <= 0:
                         break
                     if self._tested_lately(here, to, option['port']):
                         continue            # on the way to somewhere, just now
+                    if self._reuses_our_link(near[here], to):
+                        print("  Not testing {} to {}: we came through it".format(here, to))
+                        continue
                     left -= 1
                     if tn is None:
                         tn = self._connect_to_node(near[here])
@@ -3109,16 +3141,22 @@ class NodeCrawler:
                             break
                     state = self._test_link(tn, len(near[here]), here, to, option)
                     worked += state in ('connected', 'stuck')
-                    failed += state in ('refused', 'timeout')
+                    failed += state == 'refused'
                     link = (_base_call(here), _base_call(to))
                     if state in ('connected', 'stuck'):
                         self.good_links.add(link)
                         self.failed_links.discard(link)
-                    elif state in ('refused', 'timeout') and link not in self.good_links:
+                    elif state == 'refused' and link not in self.good_links:
                         self.failed_links.add(link)     # find another way there
                     if state not in ('connected', 'refused', 'skipped'):
                         tn.close()          # can't tell which node would answer
                         tn = None
+                    if state in ('lost', 'timeout'):
+                        lost += 1
+                        print("  Lost the connection to {}".format(here))
+                        if lost > 1:
+                            print("  Leaving the rest of its links for another run")
+                            break
                 if tn is not None:
                     self.open_session = (tn, near[here])
                 self._save_link_tests(filename)
@@ -3127,11 +3165,33 @@ class NodeCrawler:
             self._close_session()
         return worked, failed
 
+    @staticmethod
+    def _reuses_our_link(path, to):
+        """Whether connecting to a node on the way here would reset our own link.
+
+        A node is called from our call with its SSID flipped at every hop
+        (SetupNewSession in BPQ's Cmd.c), so KC1JMH-7 and KC1JMH-8 in turn, and
+        BPQ tells links apart by the two calls and the port (FindLink).
+        """
+        calls = [_base_call(call) for call in path]
+        to = _base_call(to)
+        return to in calls and (len(calls) - calls.index(to)) % 2 == 0
+
     def _test_link(self, tn, hops, here, to, option):
+        """_try_link, with 'lost' if the connection breaks."""
+        self.session_lost = False
+        try:
+            return self._try_link(tn, hops, here, to, option)
+        except (EOFError, OSError):
+            return 'lost'
+
+    def _try_link(self, tn, hops, here, to, option):
         """Connect over one link and come back. Returns a _hop state, or
         'stuck' if it worked and the way back did not."""
         base, port, call = _base_call(to), option['port'], option['call'] or to
         reason = self._silent_link(tn, hops, _base_call(here), port, base, call) if option['type'] == 'rf' else None
+        if self.session_lost:
+            return 'lost'
         if reason:
             colored_print("  Not dialing {}: {}".format(call, reason), Colors.YELLOW)
             return 'skipped'
@@ -8135,7 +8195,7 @@ def main():
         print("              Connect over each radio link between known nodes that has no")
         print("              result from the last 14 days, and save which ones worked. Goes")
         print("              nearest first. A dead link can take 2 minutes or more. Give")
-        print("              COUNT to do some at a time. Add --ip:crawl for internet links.")
+        print("              COUNT to do some at a time.")
         print("       -c, --callsign CALL")
         print("              Force specific SSID for connection (e.g., -c NG1P-4).")
         print("              Repeat it to crawl several in order with one login and no")
