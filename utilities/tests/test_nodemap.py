@@ -851,6 +851,33 @@ class NetworkTest(NodemapTest):
             ('WS1EC-15', 'C 1 !KS1R-15'), ('KS1R-15', 'C 1 !AB1KI-15'), ('KS1R-15', 'C AB1KI-15'),
             ('KS1R-15', 'C 1 !N1QFY-15'), ('N1QFY-15', 'C 1 !AB1KI-15')])
 
+    def test_given_route(self):
+        # W1DTX is only in KY2D's NODES list, 2026-12-31. A target on the way
+        # ends the trip, and no other way is tried when a hop fails.
+        keep = dict(self.SAVED)
+        keep['KY2D-15'] = {'type': 'BPQ', 'commands': ['BBS'], 'neighbors': ['K1LX'], 'heard_on_ports': [['K1LX', 3]]}
+        keep['W1DTX-7'] = {'type': 'BPQ', 'commands': ['BBS'], 'neighbors': ['AB1KI'], 'direct_routes': {'AB1KI': {'quality': 220, 'port': 1}}}
+        nodes = dict(self.nodes(''), **{c: bpq_node(c) for c in ('KY2D-15', 'W1DTX-7')})
+        links = {('WS1EC-15', 'C KY2D-15'): 'KY2D-15', ('KY2D-15', 'C W1DTX-7'): 'W1DTX-7',
+                 ('W1DTX-7', 'C 1 AB1KI-15'): 'AB1KI-15'}
+        first = self.new_crawler
+        def new_crawler():
+            crawler = first()
+            crawler.given_route = ['KY2D-15', 'W1DTX-7']
+            return crawler
+        self.new_crawler = new_crawler
+        way = [('WS1EC-15', 'C KY2D-15'), ('KY2D-15', 'C W1DTX-7')]
+        for target, more in (('W1DTX-7', []), ('AB1KI-15', [('W1DTX-7', 'C 1 !AB1KI-15')])):
+            crawler, network = self.run_network(nodes, links, keep, target=target)
+            self.assertIn(target.split('-')[0], crawler.freshly_crawled)
+            self.assertEqual(self.dials(network), way + more)
+        # Known from now on
+        self.assertIn('KY2D-15    C W1DTX-7 ', self.quiet(crawler.paths_report, self.saved['nodes'], 'AB1KI'))
+        del links[('KY2D-15', 'C W1DTX-7')]
+        crawler, network = self.run_network(nodes, links, keep, target='AB1KI-15')
+        self.assertEqual(self.dials(network), way)
+        self.assertNotIn('AB1KI', crawler.freshly_crawled)
+
     def test_node_sharing_a_call_is_reached_past_the_other(self):
         # WD1O-15 hangs off W1BKW, and WS1EC links to WD1O-14
         def saved(**links):

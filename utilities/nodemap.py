@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.14.5
+Version: 1.15.0
 """
 
-__version__ = '1.14.5'
+__version__ = '1.15.0'
 
 import sys
 import contextlib
@@ -1312,6 +1312,7 @@ class NodeCrawler:
         self.alias_to_call = {}  # Global alias->callsign-SSID mapping: {'CHABUR': 'KS1R-13'}
         self.call_to_alias = {}  # Reverse lookup: {'KS1R': 'CHABUR'}
         self.last_heard = {}  # MHEARD timestamps: {callsign: seconds_ago}
+        self.given_route = []  # --via: the nodes to go through, exactly these
         self.heard_at = {}    # Full call -> when any node last heard it
         self.intermittent_links = {}  # Failed connections: {(from, to): [attempts]}
         self.queue = deque()  # BFS queue for crawling: entries are (callsign, path, quality)
@@ -1901,6 +1902,8 @@ class NodeCrawler:
             port = self.route_ports.get(base)       # another node's number for it
         ssid = (self.cli_forced_ssids.get(base) or self._shared_call_ssid(here, base)
                 or self.netrom_ssid_map.get(base, target))
+        if self.given_route and '-' in target:
+            ssid = target
         alias = self.call_to_alias.get(base)
         if alias and (alias == base or self._is_valid_callsign(alias)):
             alias = None
@@ -1909,7 +1912,8 @@ class NodeCrawler:
             ssid, port, digis = via
         numbered = kind not in ('JNOS', 'Kantronics')
 
-        if port and kind == 'BPQ' and not via and (here, base) not in self.good_links:
+        if (port and kind == 'BPQ' and not via and not self.given_route
+                and (here, base) not in self.good_links):
             reason = self._silent_link(tn, i, here, port, base, ssid)
             if reason:
                 self.skip_reason = reason
@@ -1941,7 +1945,10 @@ class NodeCrawler:
         elif port == 0:
             commands.append('C {}'.format(ssid))        # a node with no port numbers
         if numbered and not via and (alias or (port and force)):
-            commands.append('C {}'.format(alias or ssid))       # by its own route
+            # by its own route
+            commands.append('C {}'.format(ssid if self.given_route else alias or ssid))
+        if not commands and numbered and self.given_route:
+            commands.append('C {}'.format(ssid))        # a node in its NODES list
         if not commands:
             print("  No port on record from {} to {} - asking {}".format(here, base, here))
             command = self._ask_way(tn, i, here, base, ssid)
@@ -1952,7 +1959,8 @@ class NodeCrawler:
         state = 'refused'
         while commands:
             command = commands.pop(0)
-            state = self._dial(tn, here, base, alias, kind, command, len(path) - i)
+            # On a given route there is nothing else to try, so wait longer
+            state = self._dial(tn, here, base, alias, kind, command, len(path) - (0 if self.given_route else i))
             if state != 'refused':
                 break
             if '!' in command and self.refusal == 'invalid':
@@ -1986,6 +1994,9 @@ class NodeCrawler:
                 self._note_link(here, call, port, True)
             elif self.refusal == 'failure with':
                 self._note_link(here, call, port, False)
+        elif self.given_route and len(words) == 2 and state == 'connected':
+            # Through that node's NODES list. No one link, but a way to go.
+            self._note_link(here, words[1], None, True)
         return state
 
     def _link_key(self, here, call):
@@ -1997,7 +2008,7 @@ class NodeCrawler:
         """Keep the result of a connect made over one link."""
         if self.mobile and here == _base_call(self.callsign):
             return                  # wherever the vehicle happened to be
-        if not port.isdigit():
+        if port and not port.isdigit():
             port = self._jnos_port_number(here, port)
         tests = self.link_tests.setdefault(self._link_key(here, call), [])
         tests.append({'at': _now(), 'port': int(port) if port else None, 'ok': ok})
@@ -4751,7 +4762,9 @@ class NodeCrawler:
             newly_failed = failed_link not in self.failed_links
             self.failed_links.add(failed_link)
             target_base = _base_call(callsign)
-            if path and newly_failed:
+            if self.given_route:
+                colored_print("  {} could not reach {}".format(*failed_link), Colors.YELLOW)
+            elif path and newly_failed:
                 colored_print("  {} could not reach {} - looking for another route to {}".format(
                     failed_link[0], failed_link[1], callsign), Colors.YELLOW)
                 alt_path = self._find_alternate_path(target_base)
@@ -6456,6 +6469,11 @@ class NodeCrawler:
                             len(self.netrom_ssid_map), len(self.route_ports)))
                     
                     forced_path = self._path_past_twin(target_ssid, nodes_data)
+                    if self.given_route:
+                        # A target on the way ends the trip there
+                        forced_path = list(self.given_route)
+                        if target_ssid in forced_path:
+                            forced_path = forced_path[:forced_path.index(target_ssid)]
                     if forced_path is None:
                         forced_path = self._find_path_to_node(target_base, nodes_data)
                     found_path = forced_path is not None
@@ -8310,6 +8328,10 @@ def main():
         print("              Force specific SSID for connection (e.g., -c NG1P-4).")
         print("              Repeat it to crawl several in order with one login and no")
         print("              prompts, stopping at the first that fails: -c A-15 -c B-15")
+        print("       --via CALL[,CALL...]")
+        print("              Go to the -c node through these nodes, in this order, and try")
+        print("              no other way. Each only has to have the next one in its NODES")
+        print("              list or ROUTES. Example: -c W1DTX-7 --via W1BKW-15,KY2D-15")
         print("")
         print("       --force-ssid BASE FULL")
         print("              Force SSID mapping (can be used multiple times).")
@@ -8851,6 +8873,7 @@ def main():
     i = 1
     unknown_args = []
     targets = []  # every --callsign, in order
+    given_route = []
     test_links, test_limit = False, None
     while i < len(sys.argv):
         arg = sys.argv[i]
@@ -8992,6 +9015,12 @@ def main():
             if not max_hops_explicit and not start_node:
                 max_hops = 0
             i += 2
+        elif arg == '--via' and i + 1 < len(sys.argv):
+            given_route = [call for call in sys.argv[i + 1].upper().split(',') if call]
+            if not given_route or not all(re.match(r'[A-Z0-9]+-\d+$', call) for call in given_route):
+                colored_print("Error: --via requires calls with SSIDs (e.g., W1BKW-15,KY2D-15)", Colors.RED)
+                sys.exit(1)
+            i += 2
         elif arg == '--test-links':
             test_links = True
             i += 1
@@ -9060,6 +9089,9 @@ def main():
             colored_print("Error: Silent mode (-y/--yes) requires a login: -u and -p, or "
                           "NODEMAP_USER and NODEMAP_PASS", Colors.RED)
             sys.exit(1)
+    if given_route and (not targets or start_node):
+        colored_print("Error: --via needs -c, and does not work with a start node", Colors.RED)
+        sys.exit(1)
     if test_links and (targets or start_node or resume or max_hops_explicit or '--mobile' in sys.argv):
         colored_print("Error: --test-links does not crawl. It does not work with MAX_HOPS, "
                       "-c, a start node, --resume or --mobile", Colors.RED)
@@ -9183,6 +9215,7 @@ def main():
         
         # Pass CLI-forced SSIDs to crawler so they survive resume
         crawler.cli_forced_ssids = cli_forced_ssids
+        crawler.given_route = given_route
         
         crawler.crawl_network(start_node=start_node, forced_target=forced_target)
         
