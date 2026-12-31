@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
-- **utilities/nodemap.py 1.13.3**: less airtime spent on dead ends, and a mode
+- **utilities/nodemap.py 1.13.4**: less airtime spent on dead ends, and a mode
   for vehicles.
   - `--mobile` maps the nodes heard from wherever the station is and leaves the
     station itself out. It goes one hop unless MAX_HOPS is given. A fixed node

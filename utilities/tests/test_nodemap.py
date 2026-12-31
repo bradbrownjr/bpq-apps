@@ -857,6 +857,15 @@ class NetworkTest(NodemapTest):
             nodes, {('WS1EC-15', 'C 1 K1WJY-10 V W1KRP-7'): 'K1WJY-10'}, target='K1WJY-10')
         self.assertIn('K1WJY', crawler.freshly_crawled)
 
+    def test_own_routes_beat_another_nodes_port_number(self):
+        # WS1EC reaches W1BKW on port 8. KC1JMH hears it on its own port 1.
+        saved = {'WS1EC-15': {'type': 'BPQ', 'commands': ['BBS'], 'direct_routes': {
+                     'W1BKW': {'quality': 192, 'port': 8, 'ports': [{'port': 8, 'quality': 192}]}}},
+                 'KC1JMH-15': {'neighbors': ['W1BKW'], 'heard_on_ports': [['W1BKW', 1]]}, 'W1BKW-15': {}}
+        nodes = {'WS1EC-15': bpq_node('WS1EC-15'), 'W1BKW-15': bpq_node('W1BKW-15')}
+        _, network = self.run_network(nodes, {('WS1EC-15', 'C 8 W1BKW-15'): 'W1BKW-15'}, saved, target='W1BKW-15')
+        self.assertEqual(self.dials(network), [('WS1EC-15', 'C 8 W1BKW-15')])
+
     def test_used_digipeaters(self):
         self.assertEqual(nodemap._used_digis('W1KRP-7,N1DP-7*,X'), ['W1KRP-7', 'N1DP-7'])
         self.assertEqual(nodemap._used_digis('W1KRP-7'), [])

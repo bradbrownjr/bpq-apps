@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.13.3
+Version: 1.13.4
 """
 
-__version__ = '1.13.3'
+__version__ = '1.13.4'
 
 import sys
 import socket
@@ -1881,11 +1881,11 @@ class NodeCrawler:
         kind = self._hop_kind(here)
         # C PORT uses the port numbers of the node it is typed at
         port = self.node_route_ports.get(here, {}).get(base)
-        if port is None and (i == 0 or here not in self.node_route_ports):
-            port = self.route_ports.get(base)
         known_ports = self.node_route_ports_alt.get(here, {}).get(base, [])
         if port is None and known_ports:
             port = known_ports[0]           # in its ROUTES, though not heard
+        if port is None and (i == 0 or here not in self.node_route_ports):
+            port = self.route_ports.get(base)       # another node's number for it
         ssid = (self.cli_forced_ssids.get(base) or self._shared_call_ssid(here, base)
                 or self.netrom_ssid_map.get(base, target))
         alias = self.call_to_alias.get(base)
