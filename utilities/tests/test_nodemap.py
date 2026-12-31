@@ -196,6 +196,33 @@ class CrawlTest(NodemapTest):
             self.assertIn('Winlink gateway', record['info'])
             self.assertIn('K1WJY', self.crawler.freshly_crawled)
 
+    def test_last_seen_follows_heard_lists_and_connects(self):
+        # AB1KI's heard list and our connects to KS1R, 2026-12-31
+        old = '2026-08-21 01:01:26'
+        def saved(**more):
+            return dict({'type': 'BPQ', 'status': 'stale', 'last_seen': old, 'crawl_attempts': 1}, **more)
+        def heard(command):
+            if command == 'MHEARD 1':
+                return ('KNX:AB1KI-15} Heard List for Port 1\r\nW1LH-6     00:00:11:47    \r\n'
+                        'W1ZE       00:00:01:00    \r\nVE1BO-1    03:00:00:00    \r\n')
+            return bpq(command)
+        nodes = {'W1LH-6': saved(status='unreachable', consecutive_failures=1), 'KS1R-15': saved(),
+                 'W1ZE-1': saved(), 'VE1BO': saved(), 'N1QFY-15': saved()}
+        self.crawler.link_tests = {'KS1R>AB1KI': [{'at': nodemap._now(), 'port': 1, 'ok': False}],
+                                   'KS1R>N1QFY': [{'at': nodemap._now(), 'port': 1, 'ok': False}]}
+        self.crawler.loaded_nodes = nodes
+        self.crawl('AB1KI-15', FakeNode(heard))
+        with open('nodemap.json', 'w') as f:
+            json.dump({'nodes': nodes, 'connections': []}, f)
+        self.quiet(self.crawler.export_json, 'nodemap.json', merge=True)
+        with open('nodemap.json') as f:
+            after = json.load(f)['nodes']
+        for key in ('W1LH-6', 'KS1R-15', 'VE1BO'):
+            self.assertEqual(after[key]['status'], 'recent', key)
+            self.assertGreater(after[key]['last_seen'], old)
+        for key in ('W1ZE-1', 'N1QFY-15'):      # heard as a user, and a connect that failed
+            self.assertEqual((after[key]['status'], after[key]['last_seen']), ('stale', old))
+
     def test_history_is_kept_per_base_call(self):
         self.crawler._load_history({'K1WJY-10': {'last_seen': '2026-08-21 01:01:26'}})
         self.crawler._record_crawl_result('K1WJY-10', True)
@@ -1179,7 +1206,10 @@ class LinkTest(NodemapTest):
             nodemap.telnetlib = old
         with open('nodemap.json') as f:
             data = json.load(f)
-        self.assertEqual((data['nodes'], data['note']), (nodes, 'kept'))     # only results are added
+        for node in list(data['nodes'].values()) + list(nodes.values()):
+            for field in ('last_seen', 'days_since_seen', 'status'):
+                node.pop(field, None)
+        self.assertEqual((data['nodes'], data['note']), (nodes, 'kept'))     # all else is left alone
         return result, network, {k: [t['ok'] for t in v] for k, v in data['link_tests'].items()}
 
     def test_every_radio_link_is_tested_once(self):

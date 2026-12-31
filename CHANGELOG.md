@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
-- **utilities/nodemap.py 1.14.3**: routes chosen by how links perform, backup
+- **utilities/nodemap.py 1.14.4**: routes chosen by how links perform, backup
   paths, less airtime spent on dead ends, and a mode for vehicles.
   - `--paths [CALL]` prints the path to every node with what to type at each
     hop, which path to use when a node on it is down, and a path that does not
@@ -45,6 +45,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     lists and applications are read, and long replies are paged through.
   - Each question to a node is shown as it is asked, so a slow one does not look
     like a hang.
+  - A node's last-seen date and status follow every heard list and connect, not
+    only its own crawl
   - Winlink gateways are recognized, saved as `Gateway`, and sent nothing. They
     take whatever is typed for a password.
   - TheNet and Kantronics nodes are not sent PORTS if they do not have it, and

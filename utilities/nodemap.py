@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.14.3
+Version: 1.14.4
 """
 
-__version__ = '1.14.3'
+__version__ = '1.14.4'
 
 import sys
 import contextlib
@@ -1312,6 +1312,7 @@ class NodeCrawler:
         self.alias_to_call = {}  # Global alias->callsign-SSID mapping: {'CHABUR': 'KS1R-13'}
         self.call_to_alias = {}  # Reverse lookup: {'KS1R': 'CHABUR'}
         self.last_heard = {}  # MHEARD timestamps: {callsign: seconds_ago}
+        self.heard_at = {}    # Full call -> when any node last heard it
         self.intermittent_links = {}  # Failed connections: {(from, to): [attempts]}
         self.queue = deque()  # BFS queue for crawling: entries are (callsign, path, quality)
         self.queued_paths = set()  # Track queued paths to avoid duplicates: {(callsign, tuple(path))}
@@ -2115,7 +2116,39 @@ class NodeCrawler:
                           days * 86400 + hours * 3600 + minutes * 60 + seconds,
                           _used_digis(match.group(6))))
         self.heard_lists[(base, port)] = heard
+        for call, age, _ in heard:
+            at = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() - age))
+            self.heard_at[call] = max(at, self.heard_at.get(call, ''))
         return heard
+
+    def _last_contact(self, key):
+        """When a node last answered a connect or was heard, None if never.
+
+        Heard means its own SSID: a user of the same call is not the node.
+        """
+        base = _base_call(key)
+        shared = base in self._shared_calls(self._known_nodes())
+        times = [at for call, at in self.heard_at.items()
+                 if call == key or ('-' not in key and not shared and _base_call(call) == key)]
+        for link, tests in self.link_tests.items():
+            source, _, target = link.partition('>')
+            # Any result from a node means we were connected to it
+            times += [t['at'] for t in tests if t.get('at') and (
+                (t.get('ok') and target == (key if shared else base)) or (source == base and not shared))]
+        return max(times) if times else None
+
+    def _refresh_seen(self, key, node):
+        """Bring last_seen, and a status that says less, up to the last contact."""
+        contact = self._last_contact(key)
+        if not contact or contact <= (node.get('last_seen') or ''):
+            return
+        node['last_seen'] = contact
+        age = self._days_since(contact)
+        node['days_since_seen'] = round(age, 2)
+        if node.get('status') != 'online' and age <= self.RECENT_HEARD_SECONDS / 86400.0:
+            node['status'] = 'recent'
+        elif node.get('status') in (None, 'unknown', 'stale') and age <= self.STALE_AFTER_DAYS:
+            node['status'] = 'recent'
 
     def _silent_link(self, tn, hops, here, port, base, ssid):
         """Why a link is not worth dialing, from the near node's heard list.
@@ -3156,6 +3189,15 @@ class NodeCrawler:
                     print("No way left to reach {}".format(', '.join(sorted(wanted))))
                     break
                 here = min(near, key=lambda k: (len(near[k]), k))
+                back = [link for link in wanted[here]
+                        if link[0] == self._reachable_key(nodes_data, _base_call(link[0]))
+                        and self._reuses_our_link(near[here], link[0])]
+                for link in back:
+                    print("  Not testing {} to {}: we came through it".format(here, link[0]))
+                    wanted[here].remove(link)
+                if not wanted[here]:
+                    del wanted[here]        # nothing there to make the trip for
+                    continue
                 colored_print("Testing from {}".format(here), Colors.CYAN)
                 self.last_failed_link = self.skip_reason = None
                 tn = self._connect_to_node(near[here])
@@ -3175,9 +3217,6 @@ class NodeCrawler:
                         break
                     if self._tested_lately(here, to, option['port']):
                         continue            # on the way to somewhere, just now
-                    if to == self._reachable_key(nodes_data, _base_call(to)) and self._reuses_our_link(near[here], to):
-                        print("  Not testing {} to {}: we came through it".format(here, to))
-                        continue
                     left -= 1
                     if tn is None:
                         tn = self._connect_to_node(near[here])
@@ -3262,10 +3301,12 @@ class NodeCrawler:
         return 'stuck'
 
     def _save_link_tests(self, filename):
-        """Put the results in the map and leave the rest of it alone."""
+        """Put the results in the map, with when each node was last seen."""
         with open(filename) as f:
             data = json.load(f)
         data['link_tests'] = self.link_tests
+        for key, node in data['nodes'].items():
+            self._refresh_seen(key, node)
         with open(filename + '.tmp', 'w') as f:
             json.dump(data, f, indent=2)
         os.replace(filename + '.tmp', filename)
@@ -7081,6 +7122,7 @@ class NodeCrawler:
                     node['status'] = 'stale' if age > self.STALE_AFTER_DAYS else 'recent'
             else:
                 self._apply_temporal_fields(callsign, node)
+            self._refresh_seen(callsign, node)
 
         connections_data = self._annotate_connections(connections_data, nodes_data)
 
