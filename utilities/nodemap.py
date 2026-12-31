@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.13.2
+Version: 1.13.3
 """
 
-__version__ = '1.13.2'
+__version__ = '1.13.3'
 
 import sys
 import socket
@@ -1096,6 +1096,9 @@ JNOS_MORE_RE = re.compile(r'More\(N=no\)\?[ \t]*')
 ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 JNOS_BANNER_RE = re.compile(r'\(JNOS |\[JNOS-')
 
+# What the crawler says it is doing, since a slow node can take minutes.
+QUESTIONS = {'?': 'its commands', 'PORTS': 'its ports', 'NODES': 'the nodes it knows', 'ROUTES': 'its neighbors',
+             'MHEARD': 'stations it has heard', 'INFO': 'its info text'}
 # What JNOS calls the commands the crawler uses (JNOS User Manual, Appendix A).
 JNOS_COMMANDS = {'PORTS': 'P', 'NODES': 'N', 'ROUTES': 'NR', 'MHEARD': 'J', 'INFO': 'I'}
 
@@ -1905,8 +1908,9 @@ class NodeCrawler:
             commands.append('C {} {} V {}'.format(port, ssid, ' '.join(digis)))
         elif not numbered:
             # Neither takes a port number: K-Net and X-1J use "C call", and
-            # JNOS names its ports. All three find a known node by call.
-            commands.append('C {}'.format(ssid))
+            # JNOS names its ports.
+            name = self._jnos_port_name(here, port) if kind == 'JNOS' else None
+            commands.append('C {} {}'.format(name, ssid) if name else 'C {}'.format(ssid))
         elif port:
             commands.append('C {} {}'.format(port, ssid))
             for other in known_ports:
@@ -1940,6 +1944,14 @@ class NodeCrawler:
             else:
                 self.greeting = ''
         return state
+
+    def _jnos_port_name(self, base, number):
+        for key, node in self._known_nodes().items():
+            if _base_call(key) == base:
+                for port in node.get('ports') or []:
+                    if port.get('number') == number and port.get('is_rf'):
+                        return port['description'].split(':')[0]
+        return None
 
     def _ask_way(self, tn, i, here, base, ssid):
         """Ask the current node how it reaches a call. Returns a command or None."""
@@ -2147,7 +2159,10 @@ class NodeCrawler:
                             if re.search(JNOS_MORE_RE.pattern + r'\Z', said):
                                 tn.write(b'\r')
                                 self._log('SEND', b'\r')
-                            elif re.search(r'(?:\A|\n)[^\n]*>\n?\Z', said) and JNOS_END_RE.search(said):
+                                continue
+                            # The prompt can follow "More(N=no)? " on its line
+                            said = JNOS_MORE_RE.sub('\n', said)
+                            if re.search(r'(?:\A|\n)[^\n]*>\n?\Z', said) and JNOS_END_RE.search(said):
                                 break       # its prompt: nothing more is coming
                     continue
 
@@ -3184,6 +3199,37 @@ class NodeCrawler:
         self.call_to_alias[base_call] = alias
         return True
     
+    @staticmethod
+    def _jnos_routes(output, ports):
+        """JNOS NROUTE output, laid out the way BPQ does its ROUTES.
+
+        "> CCEMA:WS1EC-15  (BPQ) CUMB-ME 203 5/B    6 47    0       100 %"
+        is neighbor, port, quality, obsolescence, destinations, tries, retries
+        and how much gets through. JNOS marks a link ">" only if it was used in
+        the last minute, so one that gets anything through counts as up too.
+        """
+        numbers = {port['description'].split(':')[0]: port['number'] for port in ports}
+        lines = []
+        for match in re.finditer(
+                r'^[ \t]*(>?)[ \t]*(?:\S+:)?(\w+(?:-\d+)?)[ \t]+(?:\(\w+\)[ \t]+)?(\S+)[ \t]+(\d+)[ \t]+\d+(?:/\w)?'
+                r'[ \t]+(\d+)[ \t]+\d+[ \t]+\d+[ \t]+(\d+)[ \t]*%', output, re.MULTILINE):
+            used, call, port, quality, known, percent = match.groups()
+            if port in numbers:
+                up = used or int(percent) > 0
+                lines.append('{} {} {} {} {}'.format('>' if up else ' ', numbers[port], call, quality, known))
+        return '\n'.join(lines)
+
+    @staticmethod
+    def _jnos_heard(output, port):
+        """JNOS JHEARD output for one port, as a BPQ heard list.
+
+        Two stations to a line: "WS1EC-15  0:00:00:00  807  : WS1EC-2 ...".
+        The line above names our own station and when it last sent.
+        """
+        heard = output.split('Pkts rcvd')[-1] if 'Pkts rcvd' in output else ''
+        lines = re.findall(r'(?:^|:[ \t])[ \t]*(\w+(?:-\d+)?)[ \t]+(\d+:\d+:\d+:\d+)[ \t]+\d+', heard, re.MULTILINE)
+        return 'Heard List for Port {}\n'.format(port) + '\n'.join('  '.join(line) for line in lines)
+
     def _parse_jnos_ports(self, output):
         """Ports of a JNOS node: "vhf    :  vhf 145.010 - 1200 baud port".
 
@@ -4159,8 +4205,10 @@ class NodeCrawler:
                     return True
                 return False
 
-            def ask(command, **kwargs):
+            def ask(command, words=None, **kwargs):
                 """Send one command, and stop the crawl if the node went away.
+
+                words is what to type, where this node calls it something else.
 
                 Without this every later command reads back empty and the
                 node is stored as a complete crawl that found nothing.
@@ -4175,7 +4223,8 @@ class NodeCrawler:
                 # K1LX-15 has gone quiet for over 3 minutes and then answered.
                 # If the link gives up, BPQ says so and that ends the wait.
                 patience = max(cmd_timeout, operation_deadline - time.time())
-                reply = self._send_command(tn, command, timeout=cmd_timeout,
+                print("  Asking for {}...".format(QUESTIONS.get(command.split()[0], command)))
+                reply = self._send_command(tn, words or command, timeout=cmd_timeout,
                                            stream=stream, patience=patience, **kwargs)
                 if self.session_lost or reply is None:
                     # Replies arrive in order, so if this one never came
@@ -4186,6 +4235,7 @@ class NodeCrawler:
             self.session_lost = False
             stream = ReplyStream()
             stream.text = self.greeting
+            stream.is_jnos = bool(JNOS_BANNER_RE.search(self.greeting))
             kind = None
             
             # Inter-command delay scales with hop count
@@ -4220,7 +4270,7 @@ class NodeCrawler:
             elif stream.is_bpq:
                 kind = 'BPQ'
             help_words = set(re.findall(r'[A-Z]+', help_output.upper()))
-            raw_replies = {}
+            jnos_ports = []
 
             def query(command, **kwargs):
                 """ask(), in this node's own words. '' if it has no such command."""
@@ -4228,15 +4278,21 @@ class NodeCrawler:
                 if kind == 'Mailbox':
                     return ''
                 if kind == 'JNOS':
-                    # How JNOS lays out its routes and heard list has not been
-                    # seen yet. Keep the text instead of guessing at columns.
-                    reply = ask(JNOS_COMMANDS[name]).replace('\r', '')
+                    words = JNOS_COMMANDS[name]
+                    if name == 'MHEARD':
+                        port = int(command.split()[1])
+                        words += ' ' + jnos_ports[port - 1]['description'].split(':')[0]
+                    reply = ask(command, words=words).replace('\r', '')
                     for clutter in (ANSI_RE, JNOS_MORE_RE, JNOS_END_RE):
                         reply = clutter.sub('', reply)
                     reply = reply.strip()
-                    if name != 'INFO':
-                        raw_replies[name] = reply
-                    return reply if name in ('NODES', 'INFO') else ''
+                    if name == 'PORTS':
+                        jnos_ports.extend(self._parse_jnos_ports(reply))
+                    elif name == 'ROUTES':
+                        return self._jnos_routes(reply, jnos_ports)
+                    elif name == 'MHEARD':
+                        return self._jnos_heard(reply, port)
+                    return reply
                 if (name == 'PORTS' and kind is None and {'NODES', 'ROUTES'} <= help_words
                         and 'PORTS' not in help_words):
                     return ''           # TheNet has no PORTS command
@@ -4246,7 +4302,7 @@ class NodeCrawler:
             if check_deadline():
                 return
             ports_output = query('PORTS', expect_content='Port')
-            ports_list = self._parse_ports(ports_output)
+            ports_list = jnos_ports if kind == 'JNOS' else self._parse_ports(ports_output)
             partial_data['ports'] = ports_list  # Save partial
             time.sleep(inter_cmd_delay)
             
@@ -4339,7 +4395,7 @@ class NodeCrawler:
             
             # Kantronics / X1J4 fallback: single-port devices don't have PORTS command
             # Send plain MHEARD (no port argument) and parse columnar output
-            if not ports_list:
+            if not ports_list and kind != 'JNOS':
                 if check_deadline():
                     return
                 if self.verbose:
@@ -4707,20 +4763,22 @@ class NodeCrawler:
             if kind == 'JNOS':
                 # Its help names the sysop's own services on an "Aliases:" line
                 node_type = 'JNOS'
-                commands = re.findall(r'[A-Za-z]+', ' '.join(
-                    re.findall(r'^(?:Mail|Gateway|File|General)\s*:(.*)$', help_output, re.MULTILINE)))
+                # The rest is "Mail   : Area Kill ...", some lines carried over
+                commands = []
+                for line in help_output.splitlines():
+                    if not line.startswith('Aliases:') and re.match(r'\w+\s*:|\s+\w', line):
+                        commands += re.findall(r'[A-Za-z]+', line.split(':', 1)[-1])
                 services = re.search(r'^Aliases:(.*)$', help_output, re.MULTILINE)
                 applications = services.group(1).split() if services else []
                 if re.search(r'^Mail\s*:', help_output, re.MULTILINE):
                     applications.insert(0, 'BBS')
-                ports_list = self._parse_jnos_ports(raw_replies.get('PORTS', ''))
             if node_type == 'Mailbox':
                 applications = []
 
             # Connected, but nothing we asked was answered. That is a failed
             # crawl, not a node with no ports, neighbors or applications.
             if not (ports_list or all_aliases or routes or all_neighbors
-                    or info_output.strip() or commands or any(raw_replies.values())):
+                    or info_output.strip() or commands):
                 colored_print("  {} connected but answered nothing".format(callsign), Colors.YELLOW)
                 self._record_crawl_result(callsign, False, reason='connected but no reply')
                 return
@@ -4825,7 +4883,6 @@ class NodeCrawler:
                 'applications': applications,  # From ? command (BBS, CHAT, RMS, etc.)
                 'commands': commands,  # From ? command (all available commands)
                 'heard_via': heard_via,  # Heard only through a digipeater, so not a neighbor
-                'raw_replies': raw_replies,  # Text of replies there is no parser for yet (JNOS)
                 'port_audit': port_audit,  # HF/IP stations heard but not crawled (awareness only)
                 # Written even when False: the export merges field by field, so
                 # leaving it out would keep an old True forever.
@@ -6000,6 +6057,8 @@ class NodeCrawler:
     # --ip:audit): keeping a stale sighting around after the station has
     # gone quiet would defeat the point of auditing current conditions.
     _ALWAYS_FRESH_FIELDS = ('port_audit', 'heard_via')
+    # Only 1.13.0 to 1.13.2 wrote these
+    _DROPPED_FIELDS = ('raw_replies',)
 
     def _merge_node_record(self, callsign, fresh, existing):
         """Combine a freshly crawled node record with what we already had.
@@ -6440,6 +6499,8 @@ class NodeCrawler:
                         location[field] = fix[field]
                     else:
                         location.pop(field, None)
+            for field in self._DROPPED_FIELDS:
+                node.pop(field, None)
             self._tidy_record(node)
             self._apply_overrides(callsign, node)
             if _base_call(callsign) in shared and callsign not in crawled_keys:
