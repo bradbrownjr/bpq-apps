@@ -288,10 +288,10 @@ class RouteTest(NodemapTest):
         'KS1R-15': {'direct_routes': {'AB1KI': 240}}, 'AB1KI-15': {'neighbors': ['K1WJY']},
         'K1WJY-10': {}}
 
-    def run_c(self, dead_links):
+    def run_c(self, dead_links, extra=None):
         """Run -c K1WJY-10 with some links dead. Returns (crawler, paths tried)."""
         with open('nodemap.json', 'w') as f:
-            json.dump({'nodes': self.NODES, 'connections': []}, f)
+            json.dump({'nodes': dict(self.NODES, **(extra or {})), 'connections': []}, f)
         crawler = self.new_crawler()
         crawler.cli_forced_ssids = {'K1WJY': 'K1WJY-10'}
         tried = []
@@ -334,6 +334,14 @@ class RouteTest(NodemapTest):
         nodes['K1LX-15'] = {'alias': 'BURG', 'gridsquare': 'FN53CT', 'last_crawled': '2026-12-30 20:55:03'}
         self.assertEqual(self.crawler._find_path_to_node('K1WJY', nodes), ['WD1O', 'N1QFY', 'AB1KI'])
         self.assertEqual(self.crawler._find_path_to_node('KS1R', nodes), ['WD1O'])
+
+    def test_several_routes_failing_is_one_failure(self):
+        crawler, tried = self.run_c({('AB1KI', 'K1WJY'), ('W1LH', 'K1WJY')}, extra={
+            'KS1R-15': {'direct_routes': {'AB1KI': 240, 'W1LH': 200}},
+            'W1LH-6': {'direct_routes': {'K1WJY': 200}}})
+        self.assertEqual([t[-1] for t in tried], ['W1LH', 'AB1KI'])
+        self.assertEqual(crawler.node_history['K1WJY']['consecutive_failures'], 1)
+        self.assertEqual(crawler._node_status('K1WJY-10', {}), 'unreachable')
 
     def test_known_good_path_does_not_repeat_the_target(self):
         self.crawler._record_path_result('K1WJY-10', ['WD1O', 'N1QFY', 'AB1KI', 'K1WJY-10'], True)

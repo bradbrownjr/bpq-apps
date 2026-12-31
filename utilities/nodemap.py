@@ -47,10 +47,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.12.0
+Version: 1.12.1
 """
 
-__version__ = '1.12.0'
+__version__ = '1.12.1'
 
 import sys
 import socket
@@ -4041,7 +4041,8 @@ class NodeCrawler:
                 self.answered.add(_base_call(callsign))
                 history['consecutive_failures'] = 0
                 history['last_seen'] = _now()
-            else:
+            elif _base_call(callsign) not in self.crawl_failures:
+                # Once per run, however many routes to it were tried
                 history['consecutive_failures'] = history.get('consecutive_failures', 0) + 1
             if reason:
                 self.crawl_failures[_base_call(callsign)] = reason
