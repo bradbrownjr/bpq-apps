@@ -851,6 +851,24 @@ class NetworkTest(NodemapTest):
             ('WS1EC-15', 'C 1 !KS1R-15'), ('KS1R-15', 'C 1 !AB1KI-15'), ('KS1R-15', 'C AB1KI-15'),
             ('KS1R-15', 'C 1 !N1QFY-15'), ('N1QFY-15', 'C 1 !AB1KI-15')])
 
+    def test_node_sharing_a_call_is_reached_past_the_other(self):
+        # WD1O-15 hangs off W1BKW, and WS1EC links to WD1O-14
+        def saved(**links):
+            return {'type': 'BPQ', 'commands': ['BBS'], 'neighbors': list(links), 'last_crawled': nodemap._now(),
+                    'heard_on_ports': [[b, 1] for b in links], 'netrom_ssids': links,
+                    'link_stats': {b: [{'call': c, 'port': 1, 'quality': 200, 'up': True}] for b, c in links.items()}}
+        keep = {'WS1EC-15': saved(WD1O='WD1O-14', W1BKW='W1BKW-15'), 'WD1O-14': saved(), 'WD1O-15': saved(),
+                'W1BKW-15': saved(WD1O='WD1O-15')}
+        heard = {'WS1EC-15': ('WD1O-14', 'W1BKW-15'), 'W1BKW-15': ('WD1O-15',), 'WD1O-14': (), 'WD1O-15': ()}
+        nodes = {c: bpq_node(c, heard=''.join('{}  {}\r\n'.format(h, self.FRESH) for h in calls))
+                 for c, calls in heard.items()}
+        links = {(a, 'C 1 ' + b): b for a, calls in heard.items() for b in calls}
+        for target, dials in (('WD1O-15', [('WS1EC-15', 'C 1 !W1BKW-15'), ('W1BKW-15', 'C 1 !WD1O-15')]),
+                              ('WD1O-14', [('WS1EC-15', 'C 1 !WD1O-14')])):
+            crawler, network = self.run_network(nodes, links, keep, target=target)
+            self.assertEqual(self.dials(network), dials)
+            self.assertIn(target, crawler.crawled_records | set(crawler.nodes))
+
     def login(self, answers, silent=False):
         """Log in, typing the answers. Returns (crawler, connection)."""
         crawler = self.new_crawler()

@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.14.4
+Version: 1.14.5
 """
 
-__version__ = '1.14.4'
+__version__ = '1.14.5'
 
 import sys
 import contextlib
@@ -3017,6 +3017,21 @@ class NodeCrawler:
                     heapq.heappush(heap, (cost + max(1, 256 - usable[0]['score']) + 40, count, to,
                                           path + [(here, to, usable[0])]))
         return None
+
+    def _path_past_twin(self, key, nodes_data):
+        """The way to a node whose call another node shares, not through that one.
+
+        Paths go by call sign, so WD1O-15 would be looked for where WD1O-14
+        is. None if the call isn't shared, this is the one we link to, or
+        there is no such way.
+        """
+        base = _base_call(key)
+        if (key not in nodes_data or base not in self._shared_calls(nodes_data)
+                or key == self._reachable_key(nodes_data, base)):
+            return None
+        down = {k for k, n in nodes_data.items() if k != key and (_base_call(k) == base or self._is_down(k, n))}
+        path = self._best_path(self._link_table(nodes_data), self._own_key(nodes_data), key, down)
+        return [_base_call(here) for here, _, _ in path[1:]] if path else None
 
     def _is_down(self, key, node):
         """Whether a node was down when last tried, crawled or link-tested."""
@@ -6440,7 +6455,9 @@ class NodeCrawler:
                         print("Loaded {} SSID mappings and {} port mappings from topology".format(
                             len(self.netrom_ssid_map), len(self.route_ports)))
                     
-                    forced_path = self._find_path_to_node(target_base, nodes_data)
+                    forced_path = self._path_past_twin(target_ssid, nodes_data)
+                    if forced_path is None:
+                        forced_path = self._find_path_to_node(target_base, nodes_data)
                     found_path = forced_path is not None
                     
                     if found_path:
