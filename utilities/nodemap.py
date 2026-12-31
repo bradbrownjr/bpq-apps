@@ -47,10 +47,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.11.5
+Version: 1.12.0
 """
 
-__version__ = '1.11.5'
+__version__ = '1.12.0'
 
 import sys
 import socket
@@ -6999,6 +6999,40 @@ def _parse_port_mode(argv, long_flag, short_flag):
     return mode
 
 
+def crawl_targets(targets, args, username, password):
+    """Crawl several --callsign targets in order, one run each, no prompts.
+
+    Stops at the first one that cannot be crawled, since the next is usually
+    beyond it. Returns the exit code.
+    """
+    import subprocess
+    rest = []
+    i = 0
+    while i < len(args):
+        if args[i] in ('-c', '--callsign', '-u', '--user', '-p', '--pass'):
+            i += 2
+            continue
+        if args[i] not in ('-y', '--yes'):
+            rest.append(args[i])
+        i += 1
+    env = dict(os.environ, NODEMAP_USER=username, NODEMAP_PASS=password)
+    script = os.path.abspath(__file__)
+    for number, target in enumerate(targets, 1):
+        colored_print("\n=== {} ({} of {}) ===".format(target, number, len(targets)), Colors.CYAN)
+        sys.stdout.flush()
+        try:
+            code = subprocess.call([sys.executable, script, '-c', target, '-y'] + rest, env=env)
+        except KeyboardInterrupt:
+            code = 130
+        if code:
+            left = targets[number:]
+            colored_print("\n{} was not fully crawled.{}".format(
+                target, " Not tried: {}".format(', '.join(left)) if left else ''), Colors.YELLOW)
+            return code
+    colored_print("\nAll {} nodes crawled.".format(len(targets)), Colors.GREEN)
+    return 0
+
+
 def main():
     """Main entry point."""
     # Ignore-list management (fast exits, no crawl, no node connection)
@@ -7602,6 +7636,8 @@ def main():
         print("   Node Operations:")
         print("       -c, --callsign CALL")
         print("              Force specific SSID for connection (e.g., -c NG1P-4).")
+        print("              Repeat it to crawl several in order with one login and no")
+        print("              prompts, stopping at the first that fails: -c A-15 -c B-15")
         print("")
         print("       --force-ssid BASE FULL")
         print("              Force SSID mapping (can be used multiple times).")
@@ -7657,7 +7693,8 @@ def main():
         print("")
         print("       -y, --yes")
         print("              Silent/autonomous mode. Assumes 'yes' to all prompts.")
-        print("              Requires -u and -p for authentication. Auto-generates maps.")
+        print("              Auto-generates maps. Asks for the login before starting; with")
+        print("              no terminal, set -u and -p, or NODEMAP_USER and NODEMAP_PASS.")
         print("")
         print("       -h, --help, /?")
         print("              Show this help message.")
@@ -8141,6 +8178,7 @@ def main():
     # Parse options
     i = 1
     unknown_args = []
+    targets = []  # every --callsign, in order
     while i < len(sys.argv):
         arg = sys.argv[i]
         if (arg == '--user' or arg == '-u') and i + 1 < len(sys.argv):
@@ -8270,6 +8308,7 @@ def main():
                         colored_print("Warning: Skipping '{}' - cannot merge output file into itself".format(pattern), Colors.YELLOW)
         elif (arg == '--callsign' or arg == '-c') and i + 1 < len(sys.argv):
             forced_ssid = sys.argv[i + 1].upper()
+            targets.append(forced_ssid)
             # Validate format: CALL-SSID
             if '-' not in forced_ssid:
                 colored_print("Error: --callsign requires SSID (e.g., NG1P-4)", Colors.RED)
@@ -8326,13 +8365,27 @@ def main():
         sys.exit(1)
     
     # Silent mode validation: requires username and password
-    if silent_mode:
-        if not username or not password:
-            colored_print("Error: Silent mode (-y/--yes) requires -u USERNAME and -p PASSWORD", Colors.RED)
+    # Login: options first, then the environment, so a script never has to put
+    # the password on a command line.
+    username = username or os.environ.get('NODEMAP_USER')
+    if password is None:
+        password = os.environ.get('NODEMAP_PASS')
+    if silent_mode or len(targets) > 1:
+        # Ask before starting, never partway through
+        if sys.stdin.isatty():
+            import getpass
+            username = username or input("Username: ").strip()
+            if password is None:
+                password = getpass.getpass("Password: ")
+        if not username or password is None:
+            colored_print("Error: Silent mode (-y/--yes) requires a login: -u and -p, or "
+                          "NODEMAP_USER and NODEMAP_PASS", Colors.RED)
             sys.exit(1)
+    if len(targets) > 1:
+        sys.exit(crawl_targets(targets, sys.argv[1:], username, password))
+    if silent_mode:
         generate_maps = True  # Auto-generate maps in silent mode
-    
-    # Merge mode is default; use --overwrite to disable
+
     merge_mode = '--overwrite' not in sys.argv and '-o' not in sys.argv
     
     # Create crawler with specified crawl mode and exclusions
@@ -8478,7 +8531,9 @@ def main():
             html_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'nodemap-html.py')
             try:
                 import subprocess
-                result = subprocess.call(['python3', html_script, '--all'])
+                # Without a terminal it saves here instead of asking where
+                result = subprocess.call(['python3', html_script, '--all'],
+                                         stdin=subprocess.DEVNULL if silent_mode else None)
                 if result == 0:
                     colored_print("Maps generated successfully!", Colors.GREEN)
                 else:
@@ -8492,6 +8547,10 @@ def main():
         # Close log file if open
         if crawler.log_handle:
             crawler.log_handle.close()
+
+        # So a script can tell: nodemap.py -c A-15 && nodemap.py -c B-15
+        if forced_target and forced_target not in crawler.freshly_crawled:
+            sys.exit(1)
         
     except KeyboardInterrupt:
         print("\n\nCrawl interrupted by user.")
@@ -8508,6 +8567,7 @@ def main():
         # Close log file if open
         if crawler.log_handle:
             crawler.log_handle.close()
+        sys.exit(130)
 
 
 if __name__ == '__main__':

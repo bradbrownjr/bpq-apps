@@ -342,6 +342,58 @@ class RouteTest(NodemapTest):
         self.assertEqual(self.crawler._find_path_to_node('K1WJY', self.NODES), ['WD1O', 'KS1R', 'AB1KI'])
 
 
+class CommandLineTest(NodemapTest):
+
+    def run_main(self, args, codes=(), reached=True):
+        """Run main(). Returns (exit code, child runs as (args, user, password))."""
+        import subprocess
+        runs, codes = [], list(codes)
+
+        def call(command, env=None, stdin=None):
+            if command[1].endswith('nodemap-html.py'):
+                self.assertEqual(stdin, subprocess.DEVNULL)     # must not ask
+                return 0
+            runs.append((command[2:], (env or {}).get('NODEMAP_USER'), (env or {}).get('NODEMAP_PASS')))
+            return codes.pop(0) if codes else 0
+
+        def crawl(crawler, start_node=None, forced_target=None):
+            crawler.crawled_with = (crawler.username, crawler.password)
+            self.used = crawler
+            if reached:
+                crawler.freshly_crawled.add(forced_target)
+        saved = (sys.argv, subprocess.call, nodemap.NodeCrawler.crawl_network, dict(os.environ))
+        sys.argv = ['nodemap.py'] + args
+        subprocess.call, nodemap.NodeCrawler.crawl_network = call, crawl
+        try:
+            self.quiet(nodemap.main)
+            return 0, runs
+        except SystemExit as e:
+            return e.code or 0, runs
+        finally:
+            sys.argv, subprocess.call, nodemap.NodeCrawler.crawl_network = saved[:3]
+            os.environ.clear()
+            os.environ.update(saved[3])
+
+    LOGIN = ['-u', 'N0CALL', '-p', 'secret']
+
+    def test_several_targets_run_in_order_with_one_login(self):
+        code, runs = self.run_main(['-c', 'AB1KI-15', '-c', 'k1wjy-10', '-l'] + self.LOGIN)
+        self.assertEqual(code, 0)
+        self.assertEqual(runs, [(['-c', 'AB1KI-15', '-y', '-l'], 'N0CALL', 'secret'),
+                                (['-c', 'K1WJY-10', '-y', '-l'], 'N0CALL', 'secret')])
+
+    def test_stops_at_the_first_target_that_fails(self):
+        code, runs = self.run_main(['-c', 'AB1KI-15', '-c', 'K1WJY-10'] + self.LOGIN, codes=[1])
+        self.assertEqual((code, len(runs)), (1, 1))
+
+    def test_exit_code_says_whether_the_target_was_crawled(self):
+        os.environ.update(NODEMAP_USER='N0CALL', NODEMAP_PASS='secret')
+        self.assertEqual(self.run_main(['1', 'WS1EC', '-c', 'AB1KI-15', '-y'])[0], 0)
+        self.assertEqual(self.used.crawled_with, ('N0CALL', 'secret'))
+        os.environ.update(NODEMAP_USER='N0CALL', NODEMAP_PASS='secret')
+        self.assertEqual(self.run_main(['1', 'WS1EC', '-c', 'AB1KI-15', '-y'], reached=False)[0], 1)
+
+
 class PortTest(NodemapTest):
 
     def check(self, description, port_type, frequency):
