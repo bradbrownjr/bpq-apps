@@ -2919,7 +2919,7 @@ class NodeCrawler:
             if here in seen:
                 continue
             seen.add(here)
-            for to, options in table.get(here, {}).items():
+            for to, options in sorted(table.get(here, {}).items()):
                 if to in seen or to in down or (here, to) in links:
                     continue
                 usable = [o for o in options if internet or o['type'] in ('rf', 'hf')]
@@ -3096,7 +3096,8 @@ class NodeCrawler:
                         self.failed_links.add(self.last_failed_link)
                     self._save_link_tests(filename)
                     continue
-                for to, option in wanted.pop(here):
+                # Best link first, so a short run covers the ones that matter
+                for to, option in sorted(wanted.pop(here), key=lambda w: (-w[1]['score'], w[0], w[1]['port'])):
                     if left <= 0:
                         break
                     if self._tested_lately(here, to, option['port']):
