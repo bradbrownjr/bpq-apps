@@ -7,8 +7,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
-- **utilities/nodemap.py 1.13.4**: less airtime spent on dead ends, and a mode
-  for vehicles.
+- **utilities/nodemap.py 1.14.0**: routes chosen by how links perform, backup
+  paths, less airtime spent on dead ends, and a mode for vehicles.
+  - `--paths [CALL]` prints the path to every node with what to type at each
+    hop, which path to use when a node on it is down, and a path that does not
+    use the internet. It ends with the nodes that have no backup. It reads the
+    saved map and sends nothing.
+  - `--test-links [COUNT]` connects over each radio link that has no result from
+    the last 14 days, nearest first, and saves which ones worked. It returns to
+    the same node after each one instead of connecting all over again.
+  - Routes are chosen by frames sent and retried (`ROUTES V`, JNOS `NROUTE`) and
+    by how earlier connects went. NET/ROM quality is a number the sysop typed
+    in, so it is only the starting point. A path that worked is reused for 14
+    days, not forever.
+  - A BPQ node is asked for the exact link (`C 1 !CALL`). Without the `!` it
+    takes its own route, so a radio link could seem to work when the connect
+    went over the internet. If the link fails, the node's own route is tried.
+  - Links that are in ROUTES but down are saved in `link_stats`, and connect
+    results in `link_tests`. `--merge` combines the results of several stations.
   - `--mobile` maps the nodes heard from wherever the station is and leaves the
     station itself out. It goes one hop unless MAX_HOPS is given. A fixed node
     with the same call sign and another SSID stays on the map.

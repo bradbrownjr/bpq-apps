@@ -50,12 +50,14 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.13.4
+Version: 1.14.0
 """
 
-__version__ = '1.13.4'
+__version__ = '1.14.0'
 
 import sys
+import contextlib
+import io
 import socket
 import time
 import json
@@ -1159,6 +1161,8 @@ class ReplyStream(object):
         Nodes that are not BPQ do not label their replies, so for them it is
         whatever arrived after the command.
         """
+        if command == 'ROUTES V':
+            command = 'ROUTES'          # the reply has the same header
         replies = self._replies()
         # Only BPQ sends these. A Kantronics node has a similar prompt.
         self.is_bpq = self.is_bpq or any(
@@ -1371,6 +1375,9 @@ class NodeCrawler:
         self.loaded_connection_history = {}  # from a previous export's connections
         self.path_history = {}       # target base -> [{path, ok, at}]
         self.link_quality = {}       # "FROM>TO" -> best observed NET/ROM quality
+        # "FROM>TO" -> [{at, port, ok}], only for connects made over that very link
+        self.link_tests = {}
+        self.refusal = ''            # how the last connect command was refused
     
     def _write_log_header(self, log_file):
         """Write header with version and metadata to log file on first use."""
@@ -1912,15 +1919,19 @@ class NodeCrawler:
             name = self._jnos_port_name(here, port) if kind == 'JNOS' else None
             commands.append('C {} {}'.format(name, ssid) if name else 'C {}'.format(ssid))
         elif port:
-            commands.append('C {} {}'.format(port, ssid))
+            # BPQ takes its own route to a node it knows, whatever port is
+            # given: "C 1 W1BKW-15" went over the internet. A "!" keeps it to
+            # that port (G8BPQ Node Commands, "Force L2 connect to Node").
+            force = '!' if kind == 'BPQ' else ''
+            commands.append('C {} {}{}'.format(port, force, ssid))
             for other in known_ports:
                 if other and other != port:
-                    commands.append('C {} {}'.format(other, ssid))
+                    commands.append('C {} {}{}'.format(other, force, ssid))
                     break
         elif port == 0:
             commands.append('C {}'.format(ssid))        # a node with no port numbers
-        if alias and numbered and not via:
-            commands.append('C {}'.format(alias))
+        if numbered and not via and (alias or (port and kind == 'BPQ')):
+            commands.append('C {}'.format(alias or ssid))       # by its own route
         if not commands:
             print("  No port on record from {} to {} - asking {}".format(here, base, here))
             command = self._ask_way(tn, i, here, base, ssid)
@@ -1929,21 +1940,59 @@ class NodeCrawler:
             commands.append(command)
 
         state = 'refused'
-        for command in commands:
-            tn.read_very_eager()
-            print("  {} to {}: {}".format(here, base, command))
-            data = '{}\r'.format(command).encode('ascii')
-            tn.write(data)
-            self._log('SEND', data)
-            state = self._await_connect(tn, base, alias, kind, self._calculate_connection_timeout(len(path) - i))
+        while commands:
+            command = commands.pop(0)
+            state = self._dial(tn, here, base, alias, kind, command, len(path) - i)
             if state != 'refused':
                 break
+            if '!' in command and self.refusal == 'invalid':
+                commands.insert(0, command.replace('!', ''))    # BPQ too old for it
         if state == 'connected':
             if i == len(path) - 1 and self._hop_kind(base) != 'BPQ':
                 self.greeting = self._hear_out(tn, self.greeting)
             else:
                 self.greeting = ''
         return state
+
+    def _dial(self, tn, here, base, alias, kind, command, hops):
+        """Send one connect command and note what it says about the link."""
+        tn.read_very_eager()
+        print("  {} to {}: {}".format(here, base, command))
+        data = '{}\r'.format(command).encode('ascii')
+        tn.write(data)
+        self._log('SEND', data)
+        self.refusal = ''
+        state = self._await_connect(tn, base, alias, kind, self._calculate_connection_timeout(hops))
+        # Only a connect held to one port says anything about that link. A
+        # port closed to users ("Sorry, ...") or a busy node does not.
+        words = command.split()
+        if len(words) > 2 and ('!' in command or ' V ' in command or kind == 'JNOS'):
+            port = words[1]
+            if state == 'connected':
+                self._note_link(here, base, port, True)
+            elif state == 'timeout' or self.refusal == 'failure with':
+                self._note_link(here, base, port, False)
+        return state
+
+    def _note_link(self, here, base, port, ok):
+        """Keep the result of a connect made over one link."""
+        if self.mobile and here == _base_call(self.callsign):
+            return                  # wherever the vehicle happened to be
+        if not port.isdigit():
+            port = self._jnos_port_number(here, port)
+        tests = self.link_tests.setdefault('{}>{}'.format(here, base), [])
+        tests.append({'at': _now(), 'port': int(port) if port else None, 'ok': ok})
+        del tests[:-self.MAX_LINK_TESTS]
+
+    MAX_LINK_TESTS = 20
+
+    def _jnos_port_number(self, base, name):
+        for key, node in self._known_nodes().items():
+            if _base_call(key) == base:
+                for port in node.get('ports') or []:
+                    if port['description'].split(':')[0] == name:
+                        return port['number']
+        return None
 
     def _jnos_port_name(self, base, number):
         for key, node in self._known_nodes().items():
@@ -1989,6 +2038,7 @@ class NodeCrawler:
                     self.greeting = text[reply.end():]      # can come in the same packet
                     return 'connected'
                 print("  {}".format(reply.group(0)[1:].strip()))
+                self.refusal = reply.group(1).lower()
                 return 'refused'
             if SESSION_ENDED_RE.search(text):
                 print("  Session ended while connecting to {}".format(base))
@@ -2000,7 +2050,9 @@ class NodeCrawler:
                         print("  Connected to {} ({:.0f}s)".format(base, time.time() - started))
                         return 'connected'
                 if PLAIN_REFUSAL_RE.search(text):
-                    print("  {}".format(PLAIN_REFUSAL_RE.search(text).group(0).strip()))
+                    said = PLAIN_REFUSAL_RE.search(text).group(0).strip()
+                    print("  {}".format(said))
+                    self.refusal = 'busy' if said.upper().startswith('BUSY') else 'failure with'
                     return 'refused'
         print("  No answer from {} in {:.0f}s".format(base, timeout))
         return 'timeout'
@@ -2569,6 +2621,10 @@ class NodeCrawler:
                 if port_list:
                     port_list.sort(key=lambda p: 0 if port_types.get(p, 'rf') == 'rf' else 1)
                     alt_ports[neighbor] = port_list
+            for neighbor, entries in (node.get('link_stats') or {}).items():
+                # The same, with the links that are down
+                alt_ports[neighbor] = [e['port'] for e in sorted(entries, key=lambda e: (
+                    port_types.get(e['port'], 'rf') != 'rf', not e['up']))]
             if alt_ports:
                 self.node_route_ports_alt[base] = alt_ports
 
@@ -2585,12 +2641,102 @@ class NodeCrawler:
             return nodes_data.get(linked) or {}
         return nodes_data.get(self._reachable_key(nodes_data, base)) or {}
 
+    # What a link is worth, out of 256, before anything is known about how it
+    # performs. In ROUTES but down, heard, and heard through a digipeater.
+    DOWN_SCORE, HEARD_SCORE, DIGI_SCORE = 80, 60, 20
+
+    def _link_score(self, quality, link, port, stats, measured_at):
+        """How good a link is, out of 256, from what is known about it.
+
+        NET/ROM quality is a number the sysop typed in: KC1UIX-3 had 202 for a
+        link that got 32% through and 203 for one that got everything through.
+        So it is only the starting point, and what was measured outweighs it.
+        """
+        def fade(when, half_life):
+            age = self._days_since(when)
+            return 0.5 ** (max(age, 0) / half_life) if age is not None else 0.0
+
+        weight, total = 4.0, 4.0 * min(quality, 255) / 256
+        frames, retries = stats.get('frames') or 0, stats.get('retries') or 0
+        if frames + retries:
+            # 40 frames say as much as they are going to
+            w = 8.0 * min(1.0, (frames + retries) / 40.0) * fade(measured_at, 60)
+            weight += w
+            total += w * frames / (frames + retries)
+        for test in self.link_tests.get(link, []):
+            if test.get('port') in (port, None):
+                w = 3.0 * fade(test.get('at'), 30)
+                weight += w
+                total += w if test.get('ok') else 0
+        return max(1, int(round(256 * total / weight)))
+
+    def _link_options(self, key, node):
+        """Every way a node can reach each neighbor: {base call: [option]}.
+
+        An option is one port, best first, with 'call' ('sure' if ROUTES gave
+        it), 'port', 'type' (rf, hf, ip or None), 'score', and what it is based
+        on: 'up', 'listed', 'heard' or 'digi'.
+        """
+        here = _base_call(key)
+        types = {p.get('number'): p.get('port_type') or 'rf'
+                 for p in node.get('ports') or [] if isinstance(p, dict)}
+        ssids = node.get('netrom_ssids') or {}
+        found = {}
+
+        def add(target, port, basis, quality, call=None, stats=None, digis=None):
+            target = _base_call(target)
+            if not target or target == here:
+                return
+            options = found.setdefault(target, {})
+            if port in options or (port is None and options):
+                return              # already known from a better source
+            options[port] = {
+                'call': call or ssids.get(target), 'sure': bool(call), 'port': port, 'basis': basis,
+                'type': types.get(port, 'rf' if basis in ('heard', 'digi') else None),
+                'frames': (stats or {}).get('frames') or 0, 'retries': (stats or {}).get('retries') or 0,
+                'digis': digis,
+                'score': self._link_score(quality, '{}>{}'.format(here, target), port,
+                                          stats or {}, node.get('last_crawled'))}
+
+        heard_ports = {_base_call(call): port for call, port in node.get('heard_on_ports') or []}
+        heard = {_base_call(call) for call in node.get('neighbors') or []}
+        measured = node.get('link_stats') or {}
+        # BPQ uses quality 0 to mean "do not route through this"
+        for target, entries in measured.items():
+            for entry in entries:
+                if entry['quality'] > 0:
+                    quality = entry['quality']
+                    if not entry['up']:
+                        quality = min(quality, self.DOWN_SCORE)
+                    add(target, entry['port'], 'up' if entry['up'] else 'listed', quality, entry['call'], entry)
+        for target, detail in (node.get('direct_routes') or {}).items():
+            if target in measured:
+                continue
+            detail = detail if isinstance(detail, dict) else {'quality': detail}
+            for entry in detail.get('ports') or [detail]:
+                try:
+                    quality = int(entry.get('quality') or 0)
+                except (TypeError, ValueError):
+                    continue
+                if quality > 0:
+                    # Older crawls saved no port here
+                    port = entry.get('port')
+                    add(target, heard_ports.get(target) if port is None else port, 'up', quality)
+        for target, quality in (node.get('routes') or {}).items():
+            if target not in found and target not in measured and isinstance(quality, int) and quality > 0:
+                add(target, heard_ports.get(target), 'listed', min(quality, self.DOWN_SCORE))
+        for target in heard:
+            add(target, heard_ports.get(target), 'heard', self.HEARD_SCORE)
+        for target, entry in (node.get('heard_via') or {}).items():
+            if target not in found:
+                add(target, entry.get('port'), 'digi', self.DIGI_SCORE, entry.get('call'), digis=entry.get('digis'))
+        return {target: sorted(options.values(), key=lambda o: -o['score']) for target, options in found.items()}
+
     def _build_link_graph(self, nodes_data):
         """Build a weighted adjacency map of the network, keyed by base call.
 
-        Edges come from each node's own ROUTES output where available, since
-        that carries a real NET/ROM quality figure, and fall back to bare
-        MHEARD adjacency where it does not. Everything is normalised to base
+        Edges come from each node's own ROUTES and heard lists, scored by how
+        well they have worked (_link_score). Everything is normalised to base
         callsigns: the node records are keyed by SSID ("KX1EMA-15") while the
         neighbour lists hold bare calls ("KX1EMA"), and mixing the two is what
         made the old path search unable to see past the first hop.
@@ -2603,39 +2749,17 @@ class NodeCrawler:
                 continue
             edges = graph.setdefault(source, {})
 
-            # ROUTES: an explicit, node-reported quality per neighbour.
-            for neighbor, detail in (node.get('direct_routes') or {}).items():
-                quality = detail.get('quality') if isinstance(detail, dict) else detail
-                try:
-                    quality = int(quality)
-                except (TypeError, ValueError):
-                    continue
-                # BPQ uses quality 0 to mean "do not route through this";
-                # treat the link as absent rather than as merely poor.
-                if quality <= 0:
-                    continue
-                target = _base_call(neighbor)
-                if target and target != source:
-                    edges[target] = max(edges.get(target, 0), quality)
-
-            # MHEARD: heard on RF but with no quality figure. Score it below
-            # any real ROUTES entry so a measured path always wins.
-            for neighbor in (node.get('neighbors') or []):
-                target = _base_call(neighbor)
-                if not target or target == source:
-                    continue
+            for target, options in self._link_options(callsign, node).items():
                 if target in self.suspect_calls or self.overrides.is_ignored(target):
                     continue
-                edges.setdefault(target, 60)
-
-            # Heard only through a digipeater: a last resort.
-            for neighbor in (node.get('heard_via') or {}):
-                if neighbor != source and neighbor not in self.suspect_calls:
-                    edges.setdefault(neighbor, 20)
+                linked = (node.get('netrom_ssids') or {}).get(target)
+                if target in shared and linked in nodes_data and linked != self._reachable_key(nodes_data, target):
+                    continue        # it means the other node with that call
+                edges[target] = max(option['score'] for option in options)
         return graph
 
     def _renamed_calls(self, nodes_data):
-        """Base calls of nodes that have since come back under another call.
+        """{old base call: new record} of nodes that came back under another call.
 
         Same node alias in the same grid square, and only the other one
         crawled lately: KC1JMH-15 is now WD1O-14, K1NYY-15 is now K1LX-15.
@@ -2645,12 +2769,13 @@ class NodeCrawler:
             if node.get('alias') and node.get('gridsquare'):
                 place = (node['alias'].upper(), node['gridsquare'].upper())
                 stamp = self._parse_stamp(node.get('last_crawled')) or 0
-                latest.setdefault(place, []).append((stamp, _base_call(key)))
-        renamed = set()
+                latest.setdefault(place, []).append((stamp, key))
+        renamed = {}
         for entries in latest.values():
             newest, current = max(entries)
-            renamed.update(base for stamp, base in entries
-                           if stamp < newest and base != current)
+            for stamp, key in entries:
+                if stamp < newest and _base_call(key) != _base_call(current):
+                    renamed[_base_call(key)] = current
         return renamed
 
     def _failed_link_in(self, hops):
@@ -2663,12 +2788,14 @@ class NodeCrawler:
             previous = link[1]
         return None
 
+    REUSE_PATH_DAYS = 14
+
     def _find_path_to_node(self, target_callsign, nodes_data, source=None, avoid=()):
         """Find the best path from the local node to a target.
 
-        Dijkstra over NET/ROM link quality rather than a plain hop count: a
-        two-hop path over two solid links routes far better than a single
-        marginal one, and BPQ already tells us which is which. A fixed cost
+        Dijkstra over how well each link works rather than a plain hop count:
+        a two-hop path over two solid links routes far better than a single
+        marginal one (see _link_score). A fixed cost
         is added per hop so that, all else equal, shorter still wins.
 
         Returns a list of intermediate base callsigns (excluding both the
@@ -2686,11 +2813,13 @@ class NodeCrawler:
         graph = self._build_link_graph(nodes_data)
         if source not in graph:
             return None
-        avoid = (self._renamed_calls(nodes_data) | set(avoid)) - {target}
+        avoid = (set(self._renamed_calls(nodes_data)) | set(avoid)) - {target}
 
-        # A path that has actually worked before beats anything computed.
+        # A path that worked lately beats anything computed. After that, let
+        # the links speak for themselves: they may have changed.
         for attempt in reversed(self.path_history.get(target, []) if from_here else []):
-            if attempt.get('ok') and attempt.get('path') is not None:
+            age = self._days_since(attempt.get('at'))
+            if attempt.get('ok') and age is not None and age < self.REUSE_PATH_DAYS and attempt.get('path') is not None:
                 path = [_base_call(p) for p in attempt['path']]
                 if path[-1:] == [target]:
                     path.pop()       # recorded with the target on the end
@@ -2719,7 +2848,7 @@ class NodeCrawler:
                     continue
                 if neighbor in self.suspect_calls or self.overrides.is_ignored(neighbor):
                     continue
-                # Higher NET/ROM quality means a cheaper edge.
+                # A better link means a cheaper edge.
                 edge_cost = max(1, 256 - int(quality)) + HOP_COST
                 if (current, neighbor) in self.failed_links:
                     continue
@@ -2741,6 +2870,300 @@ class NodeCrawler:
                 return None          # disconnected; should not happen
         path.reverse()
         return path[:-1]             # drop the target itself
+
+    def _link_table(self, nodes_data):
+        """Links between nodes in the map: {from: {to: [option]}}, by full call.
+
+        Unlike _build_link_graph this keeps two nodes with one call sign apart
+        and leaves out stations that are only heard and may not be nodes.
+        """
+        shared = self._shared_calls(nodes_data)
+        renamed = self._renamed_calls(nodes_data)
+        table = {}
+        for key, node in nodes_data.items():
+            if _base_call(key) in renamed:
+                continue
+            links = table.setdefault(key, {})
+            for target, options in self._link_options(key, node).items():
+                if target in self.suspect_calls or self.overrides.is_ignored(target):
+                    continue
+                call = options[0]['call']
+                if target in renamed:
+                    # Heard under its old call, but the same radio
+                    to = renamed[target]
+                    if to != key and to not in links:
+                        links[to] = [dict(option, call=to, digis=None) for option in options if not option['digis']]
+                    continue
+                if target in shared:
+                    to = call if call in nodes_data else None
+                else:
+                    to = self._reachable_key(nodes_data, target)
+                    if to is None and any(o['basis'] in ('up', 'listed') for o in options):
+                        to = call or target
+                if to and to != key:
+                    # A heard list has whatever SSID was heard, maybe a mailbox
+                    links[to] = [option if option['sure'] or '-' not in to
+                                 else dict(option, call=to) for option in options]
+        return table
+
+    @staticmethod
+    def _best_path(table, start, goal, down=(), links=(), internet=True):
+        """The best path as [(from, to, option)], or None. Leaves out the
+        nodes in down and the (from, to) pairs in links."""
+        import heapq
+        heap, seen, count = [(0, 0, start, [])], set(), 0
+        while heap:
+            cost, _, here, path = heapq.heappop(heap)
+            if here == goal:
+                return path
+            if here in seen:
+                continue
+            seen.add(here)
+            for to, options in table.get(here, {}).items():
+                if to in seen or to in down or (here, to) in links:
+                    continue
+                usable = [o for o in options if internet or o['type'] in ('rf', 'hf')]
+                if usable:
+                    count += 1
+                    # The same cost as _find_path_to_node
+                    heapq.heappush(heap, (cost + max(1, 256 - usable[0]['score']) + 40, count, to,
+                                          path + [(here, to, usable[0])]))
+        return None
+
+    def _own_key(self, nodes_data):
+        base = _base_call(self.callsign or '')
+        return self.own_ssid if self.own_ssid in nodes_data else self._reachable_key(nodes_data, base)
+
+    def _describe_link(self, here, to, option, nodes_data):
+        """One hop as (command, kind of link, what is known about it)."""
+        call = option['call'] or to
+        command = 'C {}'.format(call)
+        software = (nodes_data.get(here) or {}).get('type')
+        if option['port']:
+            if software == 'JNOS':
+                names = [p['description'].split(':')[0] for p in nodes_data[here].get('ports') or []
+                         if p.get('number') == option['port']]
+                command = 'C {} {}'.format(names[0], call) if names else command
+            else:
+                force = '!' if software == 'BPQ' and not option['digis'] else ''
+                command = 'C {} {}{}'.format(option['port'], force, call)
+        if option['digis']:
+            command += ' V ' + ' '.join(reversed(option['digis']))
+        known = []
+        tests = [t for t in self.link_tests.get('{}>{}'.format(_base_call(here), _base_call(to)), [])
+                 if t.get('port') in (option['port'], None)]
+        if tests:
+            known.append('{} {}'.format('worked' if tests[-1]['ok'] else 'FAILED', tests[-1]['at'][:10]))
+        total = option['frames'] + option['retries']
+        if total >= 10:
+            known.append('{}% gets through'.format(int(round(100.0 * option['frames'] / total))))
+        if not tests:
+            seen = ((nodes_data.get(here) or {}).get('last_crawled') or '')[:10]
+            known.append({'up': 'up', 'listed': 'known but not up', 'heard': 'heard only',
+                          'digi': 'heard through a digipeater'}[option['basis']] + (', ' + seen if seen else ', date unknown'))
+        kind = {'rf': 'radio', 'hf': 'HF radio', 'ip': 'internet'}.get(option['type'], 'unknown')
+        return command, kind, ', '.join(known)
+
+    def paths_report(self, nodes_data, target=None):
+        """The way to every node, and what to use when part of it is down."""
+        start = self._own_key(nodes_data)
+        if start is None:
+            return None
+        table = self._link_table(nodes_data)
+        offline = {k for k, n in nodes_data.items() if n.get('status') in ('offline', 'unreachable')}
+        renamed = self._renamed_calls(nodes_data)
+        goals = sorted(k for k in nodes_data if k != start and _base_call(k) not in renamed
+                       and (target is None or self._same_station(target, k)))
+        lines, only_way, unreached = [], {}, []
+
+        def show(title, path):
+            lines.append('  ' + title)
+            if path is None:
+                lines.append('    No other way known')
+                return
+            for here, to, option in path:
+                command, kind, known = self._describe_link(here, to, option, nodes_data)
+                lines.append('    {:<10} {:<24} {:<9} {}'.format(here, command, kind, known).rstrip())
+
+        for goal in goals:
+            down = offline - {goal}
+            main = self._best_path(table, start, goal, down)
+            if main is None:
+                unreached.append(goal)
+                continue
+            node = nodes_data[goal]
+            lines.append('{}{}{}'.format(goal, '  ' + node['alias'] if node.get('alias') else '',
+                                         '  (offline when last tried)' if goal in offline else ''))
+            show('Main path', main)
+            backups = []             # [(what is down, path)]
+            for _, hop, _ in main[:-1]:
+                other = self._best_path(table, start, goal, down | {hop})
+                if other is None:
+                    only_way.setdefault(hop, []).append(goal)
+                backups.append((hop, other))
+            if len(main) == 1:
+                backups.append(('that link', self._best_path(table, start, goal, down, {(start, goal)})))
+            shown = []
+            for hop, other in backups:
+                calls = other and [to for _, to, _ in other]
+                for entry in shown:
+                    if entry[1] == calls:
+                        entry[0].append(hop)
+                        break
+                else:
+                    shown.append(([hop], calls, other))
+            for hops, _, other in shown:
+                show('If {} is down'.format(' or '.join(hops)), other)
+            if any(option['type'] not in ('rf', 'hf') for _, _, option in main):
+                show('Without the internet', self._best_path(table, start, goal, down, internet=False))
+            lines.append('')
+        if target is None and only_way:
+            lines.append('Nodes with no backup')
+            for hop, cut_off in sorted(only_way.items(), key=lambda item: (-len(item[1]), item[0])):
+                lines.append('  If {} is down, there is no known way to {}'.format(hop, ', '.join(cut_off)))
+            lines.append('')
+        if unreached:
+            lines.append('No path known: {}'.format(', '.join(unreached)))
+        if not goals:
+            return None
+        return ('Paths from {}, made {}\n'
+                'The ! keeps a BPQ node on that port. Without it, the node may take another route.\n\n'
+                '{}\n').format(start, _now()[:10], '\n'.join(lines).rstrip())
+
+    LINK_TEST_DAYS = 14
+
+    def _untested_links(self, nodes_data):
+        """Links to test, as {from: [(to, option)]}: radio links between known
+        nodes with no result in LINK_TEST_DAYS days."""
+        wanted = {}
+        modes = {'rf': 'crawl', 'hf': self.hf_mode, 'ip': self.ip_mode}
+        for here, links in self._link_table(nodes_data).items():
+            node = nodes_data.get(here) or {}
+            if (node.get('type') != 'BPQ' or node.get('status') in ('offline', 'unreachable')
+                    or here != self._reachable_key(nodes_data, _base_call(here))):
+                continue
+            for to, options in links.items():
+                for option in options:
+                    if (option['port'] and not option['digis'] and modes.get(option['type']) == 'crawl'
+                            and '-' in (option['call'] or to) and not self._tested_lately(here, to, option['port'])):
+                        wanted.setdefault(here, []).append((to, option))
+        return wanted
+
+    def _tested_lately(self, here, to, port):
+        for test in self.link_tests.get('{}>{}'.format(_base_call(here), _base_call(to)), []):
+            age = self._days_since(test.get('at'))
+            if test.get('port') == port and age is not None and age < self.LINK_TEST_DAYS:
+                return True
+        return False
+
+    def test_links(self, limit=None, filename='nodemap.json'):
+        """Connect over each link that has no recent result, and save what
+        happened after every node. Crawls nothing. Returns (worked, failed)."""
+        existing = self._load_existing_data(filename)
+        if not existing or not existing.get('nodes'):
+            colored_print("Nothing to test: no nodes in {}".format(filename), Colors.RED)
+            return 0, 0
+        self._prime_from_existing(existing)
+        nodes_data = self.loaded_nodes = existing['nodes']
+        self._resolve_ssid_consensus(nodes_data)
+        self._load_node_ports(nodes_data)
+        start = self._own_key(nodes_data)
+        wanted = self._untested_links(nodes_data)
+        total = sum(len(links) for links in wanted.values())
+        print("{} links have no result from the last {} days{}".format(
+            total, self.LINK_TEST_DAYS, ', testing up to {}'.format(limit) if limit and limit < total else ''))
+        left = min(limit or total, total)
+        worked = failed = 0
+        try:
+            while wanted and left > 0:
+                # The nearest node first: the way there gets tested as well
+                near = {}
+                for here in wanted:
+                    path = self._find_path_to_node(here, nodes_data) if here != start else []
+                    if path is not None:
+                        near[here] = path + ([here] if here != start else [])
+                if not near:
+                    print("No way left to reach {}".format(', '.join(sorted(wanted))))
+                    break
+                here = min(near, key=lambda k: (len(near[k]), k))
+                colored_print("Testing from {}".format(here), Colors.CYAN)
+                self.last_failed_link = self.skip_reason = None
+                tn = self._connect_to_node(near[here])
+                if tn is None:
+                    if self.last_failed_link is None or self.last_failed_link in self.failed_links:
+                        del wanted[here]
+                    else:
+                        self.failed_links.add(self.last_failed_link)
+                    self._save_link_tests(filename)
+                    continue
+                for to, option in wanted.pop(here):
+                    if left <= 0:
+                        break
+                    if self._tested_lately(here, to, option['port']):
+                        continue            # on the way to somewhere, just now
+                    left -= 1
+                    if tn is None:
+                        tn = self._connect_to_node(near[here])
+                        if tn is None:
+                            break
+                    state = self._test_link(tn, len(near[here]), here, to, option)
+                    worked += state in ('connected', 'stuck')
+                    failed += state in ('refused', 'timeout')
+                    link = (_base_call(here), _base_call(to))
+                    if state in ('connected', 'stuck'):
+                        self.good_links.add(link)
+                        self.failed_links.discard(link)
+                    elif state in ('refused', 'timeout') and link not in self.good_links:
+                        self.failed_links.add(link)     # find another way there
+                    if state not in ('connected', 'refused', 'skipped'):
+                        tn.close()          # can't tell which node would answer
+                        tn = None
+                if tn is not None:
+                    self.open_session = (tn, near[here])
+                self._save_link_tests(filename)
+        finally:
+            self._save_link_tests(filename)
+            self._close_session()
+        return worked, failed
+
+    def _test_link(self, tn, hops, here, to, option):
+        """Connect over one link and come back. Returns a _hop state, or
+        'stuck' if it worked and the way back did not."""
+        base, port, call = _base_call(to), option['port'], option['call'] or to
+        reason = self._silent_link(tn, hops, _base_call(here), port, base, call) if option['type'] == 'rf' else None
+        if reason:
+            colored_print("  Not dialing {}: {}".format(call, reason), Colors.YELLOW)
+            return 'skipped'
+        # S: come back to this node when the other end disconnects
+        state = self._dial(tn, _base_call(here), base, None, 'BPQ', 'C {} !{} S'.format(port, call), hops + 1)
+        if state != 'connected':
+            return state
+        text = ''
+        data = b'BYE\r'
+        tn.write(data)
+        self._log('SEND', data)
+        started = time.time()
+        while time.time() - started < self._calculate_connection_timeout(hops + 1):
+            chunk = tn.read_very_eager()
+            if chunk:
+                self._log('RECV', chunk)
+                text += chunk.decode('ascii', errors='ignore')
+                if 'Returned to Node' in text:
+                    return 'connected'
+                if SESSION_ENDED_RE.search(text):
+                    break
+            else:
+                time.sleep(0.4)
+        return 'stuck'
+
+    def _save_link_tests(self, filename):
+        """Put the results in the map and leave the rest of it alone."""
+        with open(filename) as f:
+            data = json.load(f)
+        data['link_tests'] = self.link_tests
+        with open(filename + '.tmp', 'w') as f:
+            json.dump(data, f, indent=2)
+        os.replace(filename + '.tmp', filename)
 
     def _record_path_result(self, target_callsign, path, ok):
         """Remember whether a path worked, for this crawl and the next one."""
@@ -2788,6 +3211,8 @@ class NodeCrawler:
         # the path that worked last time before rediscovering it over RF.
         for target, attempts in (existing.get('path_history') or {}).items():
             self.path_history[target] = attempts
+        for link, tests in (existing.get('link_tests') or {}).items():
+            self.link_tests.setdefault(link, list(tests))
         if self.verbose:
             print("Anchors: {} confirmed, {} corroborated by ROUTES".format(
                 len(self.confirmed_calls), len(self.structured_calls)))
@@ -3201,7 +3626,7 @@ class NodeCrawler:
     
     @staticmethod
     def _jnos_routes(output, ports):
-        """JNOS NROUTE output, laid out the way BPQ does its ROUTES.
+        """JNOS NROUTE output, laid out the way BPQ does its ROUTES V.
 
         "> CCEMA:WS1EC-15  (BPQ) CUMB-ME 203 5/B    6 47    0       100 %"
         is neighbor, port, quality, obsolescence, destinations, tries, retries
@@ -3212,12 +3637,13 @@ class NodeCrawler:
         lines = []
         for match in re.finditer(
                 r'^[ \t]*(>?)[ \t]*(?:\S+:)?(\w+(?:-\d+)?)[ \t]+(?:\(\w+\)[ \t]+)?(\S+)[ \t]+(\d+)[ \t]+\d+(?:/\w)?'
-                r'[ \t]+(\d+)[ \t]+\d+[ \t]+\d+[ \t]+(\d+)[ \t]*%', output, re.MULTILINE):
-            used, call, port, quality, known, percent = match.groups()
+                r'[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]*%', output, re.MULTILINE):
+            used, call, port, quality, known, tries, retries, percent = match.groups()
             if port in numbers:
                 up = used or int(percent) > 0
-                lines.append('{} {} {} {} {}'.format('>' if up else ' ', numbers[port], call, quality, known))
-        return '\n'.join(lines)
+                lines.append('{} {} {} {} {} {} {}\n'.format(
+                    '>' if up else ' ', numbers[port], call, quality, known, tries, retries))
+        return ''.join(lines)
 
     @staticmethod
     def _jnos_heard(output, port):
@@ -3510,6 +3936,30 @@ class NodeCrawler:
         
         return commands, applications
     
+    LINK_STATS_RE = re.compile(
+        r'^(>?)[ \t]*(\d+)[ \t]+(?:\w+:)?(\w+(?:-\d+)?)[ \t]+(\d+)[ \t]+\d+'
+        r'(?:(?:[ \t]*!+[ \t]*|[ \t]+)(\d+)[ \t]+(\d+)(?=\s))?', re.MULTILINE)
+
+    def _parse_link_stats(self, output):
+        """Every neighbor in ROUTES or ROUTES V, the links that are down too.
+
+        "> 1 WD1O-14   200   5!  47    3   6% 4 3000 23:10  0 200" is port,
+        neighbor, quality, destinations, then frames sent and retries. A plain
+        ROUTES line stops after the destinations.
+        """
+        stats = {}
+        for match in self.LINK_STATS_RE.finditer(output):
+            up, port, call, quality, frames, retries = match.groups()
+            call = self._normalize_callsign(call)
+            base = _base_call(call)
+            if not self._is_valid_callsign(base):
+                continue
+            entry = {'call': call, 'port': int(port), 'quality': int(quality), 'up': bool(up)}
+            if frames is not None:
+                entry.update(frames=int(frames), retries=int(retries))
+            stats.setdefault(base, []).append(entry)
+        return stats
+
     def _parse_routes(self, output):
         """
         Parse ROUTES output to find best paths to destinations.
@@ -3554,7 +4004,7 @@ class NodeCrawler:
             # Kantronics X1J4 format: "> PORT ALIAS:CALLSIGN-SSID QUALITY METRIC"
             # Example: "> 0 KNXABN:AB1KI-15 10 4"
             if line.strip().startswith('>'):
-                match = re.search(r'>\s+(\d+)\s+(\S+)\s+(\d+)', line)
+                match = re.search(r'>\s*(\d+)\s+(\S+)\s+(\d+)', line)
                 if match:
                     port_num = int(match.group(1))
                     call_field = match.group(2)
@@ -4355,7 +4805,11 @@ class NodeCrawler:
             # ROUTES is AUTHORITATIVE for node SSIDs - direct neighbor entries show actual node SSID
             if check_deadline():
                 return
-            routes_output = query('ROUTES')
+            # V adds how many frames went to each neighbor and how many of
+            # those were sent again (DisplayRoute in BPQ's Cmd.c)
+            routes_output = query('ROUTES', **({'words': 'ROUTES V'} if kind == 'BPQ' else {}))
+            link_stats = self._parse_link_stats(routes_output)
+            partial_data['link_stats'] = link_stats
             routes, route_ports, routes_ssids, direct_neighbors, direct_ports = self._parse_routes(routes_output)
             partial_data['routes'] = routes  # Save partial
             partial_data['direct_routes'] = {
@@ -4882,6 +5336,7 @@ class NodeCrawler:
                 'banner_ssid': banner_ssid,  # Exact CALL-SSID from this session's own prompt
                 'applications': applications,  # From ? command (BBS, CHAT, RMS, etc.)
                 'commands': commands,  # From ? command (all available commands)
+                'link_stats': link_stats,  # From ROUTES: every neighbor, with frames sent and retried
                 'heard_via': heard_via,  # Heard only through a digipeater, so not a neighbor
                 'port_audit': port_audit,  # HF/IP stations heard but not crawled (awareness only)
                 # Written even when False: the export merges field by field, so
@@ -6056,7 +6511,7 @@ class NodeCrawler:
     # port_audit specifically is HF/IP awareness data (see --hf:audit /
     # --ip:audit): keeping a stale sighting around after the station has
     # gone quiet would defeat the point of auditing current conditions.
-    _ALWAYS_FRESH_FIELDS = ('port_audit', 'heard_via')
+    _ALWAYS_FRESH_FIELDS = ('port_audit', 'heard_via', 'link_stats')
     # Only 1.13.0 to 1.13.2 wrote these
     _DROPPED_FIELDS = ('raw_replies',)
 
@@ -6257,7 +6712,7 @@ class NodeCrawler:
                           'intermittent_neighbors'):
                 node[field] = [n for n in node.get(field) or [] if _base_call(n) != own]
             node['heard_on_ports'] = [h for h in node.get('heard_on_ports') or [] if _base_call(h[0]) != own]
-            for field in ('routes', 'direct_routes', 'netrom_ssids', 'heard_via'):
+            for field in ('routes', 'direct_routes', 'netrom_ssids', 'heard_via', 'link_stats'):
                 node[field] = {k: v for k, v in (node.get(field) or {}).items() if _base_call(k) != own}
             node['seen_aliases'] = {k: v for k, v in (node.get('seen_aliases') or {}).items()
                                     if _base_call(v) != own}
@@ -6534,6 +6989,7 @@ class NodeCrawler:
             'suspect_callsigns': self.suspect_calls,  # Quarantined: corrupt/ghost calls
             'connection_history': self.connection_history,
             'path_history': {} if self.mobile else self.path_history,
+            'link_tests': self.link_tests,  # Connects made over one known link
             'crawl_info': {
                 'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
                 'start_node': None if self.mobile else self.callsign,
@@ -6752,6 +7208,17 @@ class NodeCrawler:
         self.connections = []
         merged['connections'] = self._annotate_connections(list(links.values()), nodes)
         merged['connection_history'] = self.connection_history
+        merged['link_tests'] = {link: list(tests) for link, tests in (ours.get('link_tests') or {}).items()}
+        for link, tests in (theirs.get('link_tests') or {}).items():
+            known = merged['link_tests'].setdefault(link, [])
+            for test in tests:
+                stamp = self._parse_stamp(test.get('at'))
+                if shift and stamp is not None:
+                    test = dict(test, at=time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stamp + shift * 60)))
+                if test not in known:
+                    known.append(test)
+            known.sort(key=lambda test: test.get('at') or '')
+            del known[:-self.MAX_LINK_TESTS]
         merged['intermittent_links'] = intermittent
         merged['suspect_callsigns'] = {
             k: v for k, v in (ours.get('suspect_callsigns') or {}).items()
@@ -7086,6 +7553,23 @@ def main():
             store.add_confirm(call, reason='sysop confirmed real')
             print("Confirmed {} as a real station - it will be crawled and mapped.".format(call))
         store.save()
+        sys.exit(0)
+
+    if '--paths' in sys.argv:
+        idx = sys.argv.index('--paths')
+        target = sys.argv[idx + 1].upper() if idx + 1 < len(sys.argv) and sys.argv[idx + 1][:1] != '-' else None
+        with contextlib.redirect_stdout(io.StringIO()):
+            crawler = NodeCrawler(resolve_locations=False)
+            data = crawler._load_existing_data('nodemap.json') or {}
+            crawler._prime_from_existing(data)
+        nodes_data = data.get('nodes') or {}
+        if not crawler.callsign:
+            crawler.callsign = (data.get('crawl_info') or {}).get('start_node')
+        report = crawler.paths_report(nodes_data, target) if crawler.callsign else None
+        if not report:
+            colored_print("Error: {} is not in nodemap.json".format(target or 'this node'), Colors.RED)
+            sys.exit(1)
+        print(report, end='')
         sys.exit(0)
 
     # Check for set-grid mode first (fast exit)
@@ -7642,6 +8126,15 @@ def main():
         print("              and leaves this station out of the map. Goes 1 hop unless you")
         print("              give MAX_HOPS. Example: 2 --mobile")
         print("")
+        print("       --paths [CALL]")
+        print("              Print the path to every node, or to CALL, with what to type at")
+        print("              each hop and what to use when a node on it is down. Uses the")
+        print("              saved map and sends nothing. Example: --paths > paths.txt")
+        print("       --test-links [COUNT]")
+        print("              Connect over each radio link between known nodes that has no")
+        print("              result from the last 14 days, and save which ones worked. Goes")
+        print("              nearest first. A dead link can take 2 minutes or more. Give")
+        print("              COUNT to do some at a time. Add --ip:crawl for internet links.")
         print("       -c, --callsign CALL")
         print("              Force specific SSID for connection (e.g., -c NG1P-4).")
         print("              Repeat it to crawl several in order with one login and no")
@@ -8187,6 +8680,7 @@ def main():
     i = 1
     unknown_args = []
     targets = []  # every --callsign, in order
+    test_links, test_limit = False, None
     while i < len(sys.argv):
         arg = sys.argv[i]
         if (arg == '--user' or arg == '-u') and i + 1 < len(sys.argv):
@@ -8327,6 +8821,12 @@ def main():
             if not max_hops_explicit and not start_node:
                 max_hops = 0
             i += 2
+        elif arg == '--test-links':
+            test_links = True
+            i += 1
+            if i < len(sys.argv) and sys.argv[i].isdigit():
+                test_limit = int(sys.argv[i])
+                i += 1
         elif arg == '--force-ssid':
             # Parse multiple --force-ssid pairs: --force-ssid BASE FULL
             if i + 2 < len(sys.argv):
@@ -8389,6 +8889,11 @@ def main():
             colored_print("Error: Silent mode (-y/--yes) requires a login: -u and -p, or "
                           "NODEMAP_USER and NODEMAP_PASS", Colors.RED)
             sys.exit(1)
+    if test_links and (targets or start_node or resume or max_hops_explicit or '--mobile' in sys.argv):
+        colored_print("Error: --test-links does not crawl. It does not work with MAX_HOPS, "
+                      "-c, a start node, --resume or --mobile", Colors.RED)
+        sys.exit(1)
+
     mobile = '--mobile' in sys.argv
     if mobile:
         if targets or start_node or resume or crawl_mode == 'new-only':
@@ -8455,6 +8960,15 @@ def main():
         print("  Place in ~/utilities/ or ~/apps/ adjacent to ~/linbpq/")
         sys.exit(1)
     
+    if test_links:
+        try:
+            worked, failed = crawler.test_links(test_limit)
+        except KeyboardInterrupt:
+            print("\nStopped. Results so far are saved.")
+            sys.exit(130)
+        print("\n{} worked, {} failed. See them with: {} --paths".format(worked, failed, sys.argv[0]))
+        return
+
     if resume:
         print("Mode: Resume (crawling unexplored nodes from nodemap.json)")
     elif merge_mode:

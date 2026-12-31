@@ -74,7 +74,7 @@ class FakeNode(object):
 
 
 def bpq(command):
-    return BPQ.get(command, '')
+    return BPQ.get(command.replace(' V', ''), '')
 
 
 class NodemapTest(unittest.TestCase):
@@ -227,7 +227,7 @@ class LateReplyTest(NodemapTest):
         self.assertEqual(node.sent.count('?'), 1)
 
     def test_long_silence_before_one_reply(self):
-        node = SlowNode(bpq, lambda command: 400 if command == 'ROUTES' else 5)
+        node = SlowNode(bpq, lambda command: 400 if command == 'ROUTES V' else 5)
         self.assertCompleteCrawl(self.crawl('KS1R-15', node))
 
     def test_list_that_stops_mid_line_is_waited_for(self):
@@ -259,12 +259,12 @@ class LateReplyTest(NodemapTest):
         self.assertCompleteCrawl(self.crawl('KS1R-15', node))
 
     def test_reply_that_never_comes_makes_the_crawl_partial(self):
-        node = FakeNode(lambda command: '' if command == 'ROUTES' else bpq(command))
+        node = FakeNode(lambda command: '' if command == 'ROUTES V' else bpq(command))
         record = self.crawl('KS1R-15', node)
         self.assertIs(record['partial'], True)
         self.assertEqual(len(record['ports']), 2)
         self.assertNotIn('KS1R', self.crawler.freshly_crawled)
-        self.assertEqual(node.sent[-2:], ['ROUTES', 'BYE'])
+        self.assertEqual(node.sent[-2:], ['ROUTES V', 'BYE'])
 
     def test_unknown_command_is_an_answer(self):
         def reply(command):
@@ -672,6 +672,7 @@ class FakeSession(object):
     def __init__(self, network):
         self.network = network
         self.at = network.start
+        self.back = None             # where S ("stay") returns to
         self.pending = 'user:'
         self.stage = 'login'
         self.sock = self
@@ -690,8 +691,20 @@ class FakeSession(object):
             return
         self.network.log.append((self.at, command))
         prompt = 'NODE:{}}} '.format(self.at)
+        if command == 'BYE':
+            if self.back:
+                self.at, self.back = self.back, None
+                self.pending += 'Returned to Node NODE:{}\r\n'.format(self.at)
+            return
         if command.startswith('C '):
-            to = self.network.links.get((self.at, command), 'Failure with ' + command.split()[-1])
+            # A link given without "!" works with it too. One given with it
+            # only works that way, and "C CALL" is the node's own route.
+            stay = command.endswith(' S')
+            command = command[:-2] if stay else command
+            links = self.network.links
+            to = links.get((self.at, command), links.get(
+                (self.at, command.replace('!', '')), 'Failure with ' + command.split()[-1].strip('!')))
+            self.back = self.at if stay else None
             if to is None:
                 return
             if to in self.network.nodes:
@@ -701,7 +714,8 @@ class FakeSession(object):
             else:
                 self.pending += '{}{}\r\n'.format(prompt, to)
             return
-        self.pending += self.network.nodes[self.at].get(command, '')
+        node = self.network.nodes[self.at]
+        self.pending += node.get(command, node.get('ROUTES', '') if command == 'ROUTES V' else '')
 
     def read_very_eager(self):
         data, self.pending = self.pending.encode(), ''
@@ -787,8 +801,8 @@ class NetworkTest(NodemapTest):
         self.assertIn('AB1KI', crawler.freshly_crawled)
         self.assertEqual(network.logins, 1)
         self.assertEqual(self.dials(network), [
-            ('WS1EC-15', 'C 1 KS1R-15'), ('KS1R-15', 'C 1 AB1KI-15'),
-            ('KS1R-15', 'C 1 N1QFY-15'), ('N1QFY-15', 'C 1 AB1KI-15')])
+            ('WS1EC-15', 'C 1 !KS1R-15'), ('KS1R-15', 'C 1 !AB1KI-15'), ('KS1R-15', 'C AB1KI-15'),
+            ('KS1R-15', 'C 1 !N1QFY-15'), ('N1QFY-15', 'C 1 !AB1KI-15')])
 
     def login(self, answers, silent=False):
         """Log in, typing the answers. Returns (crawler, connection)."""
@@ -819,13 +833,13 @@ class NetworkTest(NodemapTest):
         for heard in ('AB1KI-15  {}\r\nN1QFY-15  {}\r\n'.format(self.OLD, self.FRESH),
                       'N1QFY-15  {}\r\nW1ZE-1  {}\r\n'.format(self.FRESH, self.OLD)):
             crawler, network = self.run_network(self.nodes(heard), self.LINKS, self.SAVED, target='AB1KI-15')
-            self.assertNotIn(('KS1R-15', 'C 1 AB1KI-15'), network.log)
+            self.assertNotIn(('KS1R-15', 'C 1 !AB1KI-15'), network.log)
             self.assertIn('AB1KI', crawler.freshly_crawled)
 
     def test_short_heard_list_does_not_rule_a_station_out(self):
         crawler, network = self.run_network(
             self.nodes('N1QFY-15  {}\r\n'.format(self.FRESH)), self.LINKS, self.SAVED, target='AB1KI-15')
-        self.assertIn(('KS1R-15', 'C 1 AB1KI-15'), network.log)
+        self.assertIn(('KS1R-15', 'C 1 !AB1KI-15'), network.log)
 
     def test_never_dialed_is_not_a_failure(self):
         nodes = self.nodes('AB1KI-15  {}\r\n'.format(self.OLD))
@@ -864,7 +878,7 @@ class NetworkTest(NodemapTest):
                  'KC1JMH-15': {'neighbors': ['W1BKW'], 'heard_on_ports': [['W1BKW', 1]]}, 'W1BKW-15': {}}
         nodes = {'WS1EC-15': bpq_node('WS1EC-15'), 'W1BKW-15': bpq_node('W1BKW-15')}
         _, network = self.run_network(nodes, {('WS1EC-15', 'C 8 W1BKW-15'): 'W1BKW-15'}, saved, target='W1BKW-15')
-        self.assertEqual(self.dials(network), [('WS1EC-15', 'C 8 W1BKW-15')])
+        self.assertEqual(self.dials(network), [('WS1EC-15', 'C 8 !W1BKW-15')])
 
     def test_used_digipeaters(self):
         self.assertEqual(nodemap._used_digis('W1KRP-7,N1DP-7*,X'), ['W1KRP-7', 'N1DP-7'])
@@ -958,6 +972,161 @@ class NetworkTest(NodemapTest):
         self.assertEqual(self.saved['nodes']['WS1EC-7']['info'], 'A fixed node on a hill in Maine')
         ks1r = [n for k, n in self.saved['nodes'].items() if k.startswith('KS1R')][0]
         self.assertEqual(ks1r['neighbors'], ['WS1EC'])
+
+
+class LinkTest(NodemapTest):
+    """What is known about links, and the paths made from it."""
+
+    FRESH, SAVED, LINKS = NetworkTest.FRESH, NetworkTest.SAVED, NetworkTest.LINKS
+    run_network, nodes, dials = NetworkTest.run_network, NetworkTest.nodes, NetworkTest.dials
+
+    def test_routes_with_frame_counts(self):
+        # Laid out by DisplayRoute in BPQ's Cmd.c, also with a 2-digit port,
+        # a full frame counter and a neighbor with no frames
+        reply = ('CCEMA:WS1EC-15} Routes\n'
+                 '> 1 WD1O-14   200   5!  47    3   6% 4 3000 23:10  0 200\n'
+                 '>10 KC1UIX-3  192   6!!!12345    0   0% 4 3000 23:10  0 203 0.10s 0.12s 0\n'
+                 '  8 W1BKW-15  192   5    0    3      4 3000 00:00  0 192\n')
+        stats = self.crawler._parse_link_stats(reply)
+        self.assertEqual(stats['WD1O'], [
+            {'call': 'WD1O-14', 'port': 1, 'quality': 200, 'up': True, 'frames': 47, 'retries': 3}])
+        self.assertEqual((stats['KC1UIX'][0]['port'], stats['KC1UIX'][0]['frames']), (10, 12345))
+        self.assertEqual((stats['W1BKW'][0]['up'], stats['W1BKW'][0]['retries']), (False, 3))
+        routes, ports, _, direct, _ = self.crawler._parse_routes(reply)
+        self.assertEqual((routes['WD1O'], ports['KC1UIX'], direct), (200, 10, {'WD1O', 'KC1UIX'}))
+
+    def test_plain_routes_have_no_frame_counts(self):
+        stats = self.crawler._parse_link_stats('X:Y1ABC-1} Routes\n> 8 KB1TAE-15 192 3 \n> 1 KS1R-15 200 13!\n')
+        self.assertEqual(stats['KS1R'], [{'call': 'KS1R-15', 'port': 1, 'quality': 200, 'up': True}])
+
+    def test_what_was_measured_outweighs_the_quality_setting(self):
+        now = nodemap._now()
+        score = self.crawler._link_score
+        good, bad = {'frames': 89, 'retries': 0}, {'frames': 26, 'retries': 55}     # KC1UIX-3's own
+        self.assertGreater(score(203, 'A>B', 1, good, now), 230)
+        self.assertLess(score(202, 'A>C', 1, bad, now), 130)
+        self.assertEqual(score(200, 'A>D', 1, {}, now), 200)
+        self.crawler.link_tests['A>D'] = [{'at': now, 'port': 1, 'ok': False}]
+        self.assertLess(score(200, 'A>D', 1, {}, now), 130)
+        self.assertEqual(score(200, 'A>D', 2, {}, now), 200)          # another port
+
+    def test_connect_by_another_way_says_nothing_about_the_link(self):
+        # The node reaches W1BKW by its own route, though not on port 1
+        saved = {'WS1EC-15': {'type': 'BPQ', 'commands': ['BBS'], 'direct_routes': {
+            'W1BKW': {'quality': 192, 'port': 1}}, 'heard_on_ports': [['W1BKW', 1]]}, 'W1BKW-15': {}}
+        nodes = {'WS1EC-15': bpq_node('WS1EC-15', heard='W1BKW-15  {}\r\n'.format(self.FRESH)),
+                 'W1BKW-15': bpq_node('W1BKW-15')}
+        crawler, _ = self.run_network(nodes, {('WS1EC-15', 'C W1BKW-15'): 'W1BKW-15'}, saved, target='W1BKW-15')
+        self.assertIn('W1BKW', crawler.freshly_crawled)
+        self.assertEqual([t['ok'] for t in self.saved['link_tests']['WS1EC>W1BKW']], [False])
+
+    def test_port_closed_to_users_is_not_a_failed_link(self):
+        links = dict(self.LINKS)
+        links[('WS1EC-15', 'C 1 !KS1R-15')] = 'Sorry, port is for internode traffic only'
+        links[('WS1EC-15', 'C KS1R-15')] = 'KS1R-15'
+        heard = 'AB1KI-15  {0}\r\nN1QFY-15  {0}\r\n'.format(self.FRESH)
+        crawler, _ = self.run_network(self.nodes(heard), links, self.SAVED, target='AB1KI-15')
+        self.assertIn('AB1KI', crawler.freshly_crawled)
+        self.assertNotIn('WS1EC>KS1R', crawler.link_tests)
+        self.assertEqual([t['ok'] for t in crawler.link_tests['N1QFY>AB1KI']], [True])
+
+    PORTS = [{'number': 1, 'port_type': 'rf', 'description': '145.01'}, {'number': 8, 'port_type': 'ip', 'description': 'AXIP'}]
+
+    def path_map(self):
+        def node(alias, **links):
+            return {'type': 'BPQ', 'commands': ['BBS'], 'alias': alias, 'ports': self.PORTS, 'status': 'recent',
+                    'last_crawled': nodemap._now(), 'neighbors': [], 'link_stats': {
+                        base: [{'call': base + '-15', 'port': port, 'quality': quality, 'up': True}]
+                        for base, (port, quality) in links.items()}}
+        return {'WS1EC-15': node('CCEMA', KS1R=(1, 200), N1QFY=(1, 180), KB1TAE=(8, 240)),
+                'KS1R-15': node('BURG', AB1KI=(1, 200)), 'N1QFY-15': node('Q', AB1KI=(1, 200)),
+                'KB1TAE-15': node('TAE'), 'AB1KI-15': node('KNX', K1WJY=(1, 200)), 'K1WJY-10': node('')}
+
+    def test_paths_give_a_backup_for_each_node_on_the_way(self):
+        report = self.quiet_paths(self.path_map())
+        self.assertIn('AB1KI-15  KNX\n  Main path\n'
+                      '    WS1EC-15   C 1 !KS1R-15             radio     up, ', report)
+        self.assertIn('  If KS1R-15 is down\n    WS1EC-15   C 1 !N1QFY-15 ', report)
+        self.assertIn('  If AB1KI-15 is down\n    No other way known', report)
+        self.assertIn('If AB1KI-15 is down, there is no known way to K1WJY-10', report)
+        self.assertIn('  Without the internet\n    No other way known', report)          # KB1TAE
+        self.assertNotIn('N1QFY-15', self.quiet_paths(self.path_map(), 'KB1TAE'))
+
+    def quiet_paths(self, nodes, target=None):
+        self.crawler.own_ssid = 'WS1EC-15'
+        return self.crawler.paths_report(nodes, target)
+
+    def test_paths_from_records_of_older_versions(self):
+        nodes = self.path_map()
+        ws1ec = nodes['WS1EC-15']
+        del ws1ec['link_stats']
+        # KS1R by an old ROUTES with no port, N1QFY down, AB1KI's old call heard
+        ws1ec.update(direct_routes={'KS1R': {'quality': 200, 'port': None}}, routes={'KS1R': 200, 'N1QFY': 203},
+                     neighbors=['KS1R', 'W1OLD'], heard_on_ports=[['KS1R', 1], ['W1OLD', 1]],
+                     netrom_ssids={'KS1R': 'KS1R-2'})
+        nodes['AB1KI-15']['gridsquare'] = 'FN54'
+        nodes['W1OLD-15'] = {'alias': 'KNX', 'gridsquare': 'fn54', 'last_crawled': '2026-08-21 10:00:00'}
+        links = self.crawler._link_table(nodes)['WS1EC-15']
+        self.assertEqual({to: (o[0]['call'], o[0]['port'], o[0]['basis']) for to, o in links.items()}, {
+            'KS1R-15': ('KS1R-15', 1, 'up'), 'N1QFY-15': ('N1QFY-15', None, 'listed'), 'AB1KI-15': ('AB1KI-15', 1, 'heard')})
+
+    def test_offline_node_is_not_a_way_through(self):
+        nodes = self.path_map()
+        nodes['KS1R-15']['status'] = 'offline'
+        report = self.quiet_paths(nodes, 'AB1KI')
+        self.assertNotIn('KS1R', report)
+        self.assertIn('KS1R-15  BURG  (offline when last tried)', self.quiet_paths(nodes, 'KS1R'))
+
+    def test_paths_do_not_join_two_nodes_sharing_a_call(self):
+        nodes = self.path_map()
+        nodes['KS1R-7'] = dict(nodes['KB1TAE-15'], alias='HF')
+        nodes['WS1EC-15'].update(netrom_ssids={'KS1R': 'KS1R-7'})
+        nodes['WS1EC-15']['link_stats']['KS1R'][0]['call'] = 'KS1R-7'
+        self.assertNotIn('KS1R', self.quiet_paths(nodes, 'AB1KI'))
+        self.assertEqual(self.crawler._find_path_to_node('AB1KI', nodes), ['N1QFY'])
+
+    def link_test_run(self, limit=None):
+        nodes = self.path_map()
+        network = FakeNetwork(
+            {call: bpq_node(call, heard='W1ZE-1  {}\r\n'.format(self.FRESH)) for call in nodes},
+            {('WS1EC-15', 'C 1 KS1R-15'): 'KS1R-15', ('KS1R-15', 'C 1 AB1KI-15'): 'AB1KI-15',
+             ('AB1KI-15', 'C 1 K1WJY-15'): None})
+        with open('nodemap.json', 'w') as f:
+            json.dump({'nodes': nodes, 'connections': [], 'note': 'kept'}, f)
+        crawler = self.new_crawler()
+        crawler.own_ssid, crawler.username, crawler.password = 'WS1EC-15', 'TEST', 'test'
+        old, nodemap.telnetlib = nodemap.telnetlib, network
+        try:
+            result = self.quiet(crawler.test_links, limit)
+        finally:
+            nodemap.telnetlib = old
+        with open('nodemap.json') as f:
+            data = json.load(f)
+        self.assertEqual((data['nodes'], data['note']), (nodes, 'kept'))     # only results are added
+        return result, network, {k: [t['ok'] for t in v] for k, v in data['link_tests'].items()}
+
+    def test_every_radio_link_is_tested_once(self):
+        result, network, tests = self.link_test_run()
+        self.assertEqual({link for link, results in tests.items() if results[-1]}, {'WS1EC>KS1R', 'KS1R>AB1KI'})
+        self.assertEqual({link for link, results in tests.items() if not results[-1]}, {'WS1EC>N1QFY', 'AB1KI>K1WJY'})
+        self.assertEqual(self.dials(network)[:2], [
+            ('WS1EC-15', 'C 1 !KS1R-15 S'), ('WS1EC-15', 'C 1 !N1QFY-15 S')])
+        self.assertNotIn('KB1TAE', json.dumps(network.log))         # internet, not asked for
+        self.assertEqual(network.logins, 1)
+
+    def test_link_tests_can_be_limited(self):
+        result, network, tests = self.link_test_run(limit=1)
+        self.assertEqual((sum(result), len(tests)), (1, 1))
+
+    def test_results_from_two_stations_are_combined(self):
+        mine = {'at': '2026-12-30 10:00:00', 'port': 1, 'ok': True}
+        theirs = {'at': '2026-12-31 13:00:00', 'port': 1, 'ok': False}
+        ours = node_map('WS1EC', {}, link_tests={'A>B': [mine]})
+        other = node_map('AB1KI', {}, offset=0, link_tests={'A>B': [theirs], 'C>D': [theirs]})
+        ours['nodes'], other['nodes'] = {'KS1R-15': {}}, {'KS1R-15': {}}
+        merged = MergeTest.merge(self, ours, other)['link_tests']
+        self.assertEqual(merged['A>B'], [mine, dict(theirs, at='2026-12-31 08:00:00')])
+        self.assertEqual(len(merged['C>D']), 1)
 
 
 if __name__ == '__main__':
