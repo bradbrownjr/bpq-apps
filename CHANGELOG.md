@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
-- **utilities/nodemap.py 1.11.3**: a crawl only counts as successful once the
+- **utilities/nodemap.py 1.11.4**: a crawl only counts as successful once the
   node has answered.
   - A link that drops mid-crawl, or a node that connects and says nothing, is
     now a failed crawl. It used to be saved as a complete one that found no
@@ -16,7 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     the answer to the next command, so a heard list could be saved as a node's
     applications and its ROUTES lost. A slow reply is waited for as long as the
     node has crawl time left. One that never comes makes the crawl partial, and
-    the node still counts as online. Records already saved that way are corrected on the next export.
+    the node still counts as online. A list that stops mid-line is waited for
+    too, instead of losing the rest of it. Records already saved that way are corrected on the next export.
   - TNC mailboxes (Kantronics PBBS, AEA PK-232) are recorded as `Mailbox`, not
     BPQ, and the words in their help text are no longer listed as applications.
     Records saved by older versions are corrected on the next export.
@@ -33,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - `-c` prefers links with a measured quality, and tries up to four other
     routes when a hop fails. It never loaded the map it needed for that, so it
     always reported "all routes blocked".
+  - Routes skip a node that is back under a new call (K1NYY-15, now K1LX-15).
   - A failed link rules out that link, not the node at the end of it. A node is
     only counted as failed or offline if it was called and did not answer.
   - `nodes_crawled_this_run` lists each node with its SSID, and

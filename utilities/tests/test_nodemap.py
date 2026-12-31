@@ -229,6 +229,19 @@ class LateReplyTest(NodemapTest):
         node = SlowNode(bpq, lambda command: 400 if command == 'ROUTES' else 5)
         self.assertCompleteCrawl(self.crawl('KS1R-15', node))
 
+    def test_list_that_stops_mid_line_is_waited_for(self):
+        # K1LX-15 took 27s to send the rest of its NODES reply
+        class Pausing(SlowNode):
+            def write(self, data):
+                SlowNode.write(self, data)
+                due, text = self.due.pop()
+                if text.startswith('BURG:KS1R-15} Heard'):
+                    self.due.append((due, text[:-20]))
+                    self.due.append((due + 27, text[-20:]))
+                else:
+                    self.due.append((due, text))
+        self.assertCompleteCrawl(self.crawl('KS1R-15', Pausing(bpq, lambda command: 5)))
+
     def test_welcome_text_is_not_the_reply_to_the_first_command(self):
         node = SlowNode(bpq, lambda command: 40,
                         banner='Node - Phippsburg, ME  FN53CT \r\nUse "?" for commands and "I" for info.\r\n')
@@ -304,6 +317,13 @@ class RouteTest(NodemapTest):
         crawler, _ = self.run_c({('AB1KI', 'K1WJY')})
         self.assertEqual(crawler.node_history['K1WJY']['consecutive_failures'], 1)
         self.assertEqual(crawler._node_status('K1WJY-10', {}), 'unreachable')
+
+    def test_renamed_node_is_not_used_as_a_hop(self):
+        nodes = json.loads(json.dumps(self.NODES))
+        nodes['KS1R-15'].update(alias='BURG', gridsquare='FN53ct')
+        nodes['K1LX-15'] = {'alias': 'BURG', 'gridsquare': 'FN53CT', 'last_crawled': '2026-12-30 20:55:03'}
+        self.assertEqual(self.crawler._find_path_to_node('K1WJY', nodes), ['WD1O', 'N1QFY', 'AB1KI'])
+        self.assertEqual(self.crawler._find_path_to_node('KS1R', nodes), ['WD1O'])
 
     def test_known_good_path_does_not_repeat_the_target(self):
         self.crawler._record_path_result('K1WJY-10', ['WD1O', 'N1QFY', 'AB1KI', 'K1WJY-10'], True)

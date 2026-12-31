@@ -47,10 +47,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.11.3
+Version: 1.11.4
 """
 
-__version__ = '1.11.3'
+__version__ = '1.11.4'
 
 import sys
 import socket
@@ -1100,6 +1100,11 @@ class ReplyStream(object):
                 name = 'MHEARD ' + header.split()[-1]
             replies.append((prompt.start(), name, self.text[prompt.start():end].lstrip()))
         return replies
+
+    def is_complete(self, command, sent_at):
+        """Whether the reply to a command is here. BPQ ends every line it sends."""
+        reply = self.reply_to(command, sent_at)
+        return reply is not None and (not self.is_bpq or reply.endswith('\n'))
 
     def reply_to(self, command, sent_at):
         """The reply to a command sent when text was sent_at long, or None.
@@ -2354,8 +2359,9 @@ class NodeCrawler:
                     continue
 
                 quiet_for = time.time() - last_growth
-                if stream and response and stream.reply_to(command, sent_at) is None:
-                    # Late reply to an earlier command. This one's is coming.
+                if stream and response and not stream.is_complete(command, sent_at):
+                    # Only a late reply to an earlier command so far, or this
+                    # one stopped mid-line. The rest is coming.
                     time.sleep(poll_interval)
                     continue
                 if response and quiet_for >= quiet_window:
@@ -2815,6 +2821,25 @@ class NodeCrawler:
                 edges.setdefault(target, 60)
         return graph
 
+    def _renamed_calls(self, nodes_data):
+        """Base calls of nodes that have since come back under another call.
+
+        Same node alias in the same grid square, and only the other one
+        crawled lately: KC1JMH-15 is now WD1O-14, K1NYY-15 is now K1LX-15.
+        """
+        latest = {}
+        for key, node in nodes_data.items():
+            if node.get('alias') and node.get('gridsquare'):
+                place = (node['alias'].upper(), node['gridsquare'].upper())
+                stamp = self._parse_stamp(node.get('last_crawled')) or 0
+                latest.setdefault(place, []).append((stamp, _base_call(key)))
+        renamed = set()
+        for entries in latest.values():
+            newest, current = max(entries)
+            renamed.update(base for stamp, base in entries
+                           if stamp < newest and base != current)
+        return renamed
+
     def _failed_link_in(self, hops):
         """The first link that failed this session on a path from here, or None."""
         previous = _base_call(self.callsign)
@@ -2846,6 +2871,7 @@ class NodeCrawler:
         graph = self._build_link_graph(nodes_data)
         if source not in graph:
             return None
+        avoid = self._renamed_calls(nodes_data) - {target}
 
         # A path that has actually worked before beats anything computed.
         for attempt in reversed(self.path_history.get(target, [])):
@@ -2853,7 +2879,7 @@ class NodeCrawler:
                 path = [_base_call(p) for p in attempt['path']]
                 if path[-1:] == [target]:
                     path.pop()       # recorded with the target on the end
-                if all(hop in graph for hop in path) and not self._failed_link_in(path + [target]):
+                if all(hop in graph and hop not in avoid for hop in path) and not self._failed_link_in(path + [target]):
                     if self.verbose:
                         print("  Reusing known-good path to {}: {}".format(
                             target, ' > '.join(path) or 'direct'))
@@ -2874,7 +2900,7 @@ class NodeCrawler:
             if current == target:
                 break
             for neighbor, quality in graph.get(current, {}).items():
-                if neighbor in seen:
+                if neighbor in seen or neighbor in avoid:
                     continue
                 if neighbor in self.suspect_calls or self.overrides.is_ignored(neighbor):
                     continue
