@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.15.0
+Version: 1.15.1
 """
 
-__version__ = '1.15.0'
+__version__ = '1.15.1'
 
 import sys
 import contextlib
@@ -2828,7 +2828,10 @@ class NodeCrawler:
         for link, tests in self.link_tests.items():
             source, _, call = link.partition('>')
             if source == here and _base_call(call) not in found and tests and tests[-1].get('ok'):
-                add(call, tests[-1].get('port'), 'heard', self.HEARD_SCORE, call if '-' in call else None)
+                port = tests[-1].get('port')
+                add(call, port, 'heard', self.HEARD_SCORE, call if '-' in call else None)
+                if port is None:        # by its NODES list, over who knows what
+                    found[_base_call(call)][None]['type'] = 'nodes'
         return {target: sorted(options.values(), key=lambda o: -o['score']) for target, options in found.items()}
 
     def _build_link_graph(self, nodes_data):
@@ -3088,7 +3091,7 @@ class NodeCrawler:
             seen = ((nodes_data.get(here) or {}).get('last_crawled') or '')[:10]
             known.append({'up': 'up', 'listed': 'known but not up', 'heard': 'heard only',
                           'digi': 'heard through a digipeater'}[option['basis']] + (', ' + seen if seen else ', date unknown'))
-        kind = {'rf': 'radio', 'hf': 'HF radio', 'ip': 'internet'}.get(option['type'], 'unknown')
+        kind = {'rf': 'radio', 'hf': 'HF radio', 'ip': 'internet', 'nodes': 'node list'}.get(option['type'], 'unknown')
         return command, kind, ', '.join(known)
 
     def paths_report(self, nodes_data, target=None):

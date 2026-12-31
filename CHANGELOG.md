@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
-- **utilities/nodemap.py 1.15.0**: routes chosen by how links perform, backup
+- **utilities/nodemap.py 1.15.1**: routes chosen by how links perform, backup
   paths, less airtime spent on dead ends, and a mode for vehicles.
   - `--paths [CALL]` prints the path to every node with what to type at each
     hop, which path to use when a node on it is down, and a path that does not

@@ -872,7 +872,8 @@ class NetworkTest(NodemapTest):
             self.assertIn(target.split('-')[0], crawler.freshly_crawled)
             self.assertEqual(self.dials(network), way + more)
         # Known from now on
-        self.assertIn('KY2D-15    C W1DTX-7 ', self.quiet(crawler.paths_report, self.saved['nodes'], 'AB1KI'))
+        self.assertRegex(self.quiet(crawler.paths_report, self.saved['nodes'], 'AB1KI'),
+                         r'KY2D-15    C W1DTX-7 +node list +worked')
         del links[('KY2D-15', 'C W1DTX-7')]
         crawler, network = self.run_network(nodes, links, keep, target='AB1KI-15')
         self.assertEqual(self.dials(network), way)
