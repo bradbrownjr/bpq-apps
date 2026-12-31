@@ -242,6 +242,16 @@ class LateReplyTest(NodemapTest):
                     self.due.append((due, text))
         self.assertCompleteCrawl(self.crawl('KS1R-15', Pausing(bpq, lambda command: 5)))
 
+    def test_list_from_a_node_on_the_way_is_waited_for(self):
+        self.crawler.loaded_nodes = {'KS1R-15': {'ports': [{'number': 1}]}}
+        node = SlowNode(bpq, lambda command: 90)
+        stream = nodemap.ReplyStream()
+        ask = lambda command: self.quiet(self.crawler._ask_hop, node, command, 3, 'KS1R', stream)
+        self.assertIn('CMBWBK:KC1JMH-15', ask('NODES'))
+        self.assertIn('> 1 KC1JMH-15', ask('ROUTES'))
+        silent = FakeNode(lambda command: '')
+        self.assertEqual(self.quiet(self.crawler._ask_hop, silent, 'NODES', 3, 'KS1R', nodemap.ReplyStream()), '')
+
     def test_welcome_text_is_not_the_reply_to_the_first_command(self):
         node = SlowNode(bpq, lambda command: 40,
                         banner='Node - Phippsburg, ME  FN53CT \r\nUse "?" for commands and "I" for info.\r\n')

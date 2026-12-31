@@ -47,10 +47,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.11.4
+Version: 1.11.5
 """
 
-__version__ = '1.11.4'
+__version__ = '1.11.5'
 
 import sys
 import socket
@@ -1583,6 +1583,20 @@ class NodeCrawler:
                 print("    NRR command failed: {}".format(e))
             return (False, 0, None)
     
+    def _ask_hop(self, tn, command, hops, base, stream):
+        """Ask a node on the way for a list. Returns '' if it does not answer.
+
+        10s was not enough three hops out: KX1EMA-15 was given up on before
+        its reply arrived, so its link to AB1KI-15 was never tried.
+        """
+        known = dict(self.loaded_nodes)
+        known.update(self.nodes)
+        stream.is_bpq = stream.is_bpq or any(
+            _base_call(key) == base and node.get('ports') for key, node in known.items())
+        timeout = min(10 + hops * 25, 120)
+        return self._send_command(tn, command, timeout=timeout, stream=stream,
+                                  patience=max(timeout, hops * 100)) or ''
+
     def _connect_to_node(self, path=[]):
         """
         Connect to a node via telnet.
@@ -1763,8 +1777,12 @@ class NodeCrawler:
                         print("    No known route to {} - attempting NetRom discovery from current node...".format(callsign))
                     
                     # Get NODES command to discover aliases
+                    if i > 0:
+                        print("  No port on record from {} to {} - asking {}".format(
+                            current_node_base, lookup_call, current_node_base))
+                    hop_stream = ReplyStream()
                     try:
-                        nodes_output = self._send_command(tn, 'NODES', timeout=10, expect_content=':')
+                        nodes_output = self._ask_hop(tn, 'NODES', i, current_node_base, hop_stream)
                         all_aliases, discovered_ssids, _ = self._parse_nodes_aliases(nodes_output)
                         
                         # Update global mappings - ONLY use aliases that match consensus SSID
@@ -1897,7 +1915,7 @@ class NodeCrawler:
                                 print("    Querying ROUTES for port information...")
                             
                             try:
-                                routes_output = self._send_command(tn, 'ROUTES', timeout=15, expect_content='!')
+                                routes_output = self._ask_hop(tn, 'ROUTES', i, current_node_base, hop_stream)
                                 routes, route_ports, route_ssids, _, _ = self._parse_routes(routes_output)
                                 
                                 # Check if target is in ROUTES
@@ -1921,9 +1939,9 @@ class NodeCrawler:
                                         return None
                                 else:
                                     # Not in ROUTES either
-                                    if self.verbose:
-                                        print("    {} not in ROUTES table either".format(lookup_call))
-                                        print("    Connection impossible - target not routable from this node")
+                                    print("  {} has no route to {}".format(current_node_base, lookup_call)
+                                          if routes_output else
+                                          "  {} did not answer".format(current_node_base))
                                     tn.close()
                                     return None
                                     

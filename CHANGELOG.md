@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
-- **utilities/nodemap.py 1.11.4**: a crawl only counts as successful once the
+- **utilities/nodemap.py 1.11.5**: a crawl only counts as successful once the
   node has answered.
   - A link that drops mid-crawl, or a node that connects and says nothing, is
     now a failed crawl. It used to be saved as a complete one that found no
@@ -47,7 +47,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     its own record. Paths and hop counts saved by another node are ignored.
   - The first crawl on a node with no `nodemap.json` saves its results. It used
     to crash at the end and lose them.
-  - `-c` uses each hop's own port numbers instead of a guess.
+  - `-c` uses each hop's own port numbers instead of a guess. When the map has
+    none, it waits long enough for that node to say, and reports what it said.
   - Tests: `python3 -m unittest discover -s utilities/tests`. No node needed.
 - **apps/antenna.py 1.9**: the Moxon calculator gave wrong dimensions (for
   example a 105 inch tip gap on 20m) from made-up percentage-of-wavelength
