@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
-- **utilities/nodemap.py 1.13.0**: less airtime spent on dead ends, and a mode
+- **utilities/nodemap.py 1.13.1**: less airtime spent on dead ends, and a mode
   for vehicles.
   - `--mobile` maps the nodes heard from wherever the station is and leaves the
     station itself out. It goes one hop unless MAX_HOPS is given. A fixed node
@@ -21,9 +21,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     waiting for.
   - A station heard only through a digipeater is saved in `heard_via`, not as a
     neighbor, and is dialed through that digipeater.
-  - JNOS nodes are recognized and get JNOS commands. The text of their port,
-    route and heard lists is saved in `raw_replies` until there is a real one to
-    write a parser from.
+  - JNOS nodes are recognized and get JNOS commands. Long replies are paged
+    through, and ports and applications are saved. The text of their route and
+    heard lists is kept in `raw_replies` until there is a real one to write a
+    parser from.
   - TheNet and Kantronics nodes are not sent PORTS if they do not have it, and
     are given `C CALL` with no port number.
   - A refused connect ends the wait whatever the reason. "Error - Node ... has

@@ -846,6 +846,37 @@ class NetworkTest(NodemapTest):
         self.assertEqual(record['raw_replies']['ROUTES'], 'some routes')
         self.assertEqual(crawler._hop_kind('KC1UIX'), 'JNOS')
 
+    def test_jnos_as_kc1uix_answers(self):
+        # From a live session, 2026-12-30, shortened
+        nodes = {
+            'WS1EC-15': bpq_node('WS1EC-15', '> 1 KC1UIX-3 192 1!\r\n', 'KC1UIX-3  ' + self.FRESH + '\r\n'),
+            'KC1UIX-3': {
+                'welcome': '[JNOS-2.0r-rc-B1FHIM$]\r\n>\r\n',
+                '?': 'Aliases: BOFH DX GAMES WX\r\nMail   : Area Kill List Read Send Verbose\r\n'
+                     'General: ?-Help Bye CONVers Finger Help Info IHeard\r\n\r\n>\r\n',
+                'P': 'Available AX.25 Ports:\r\nN2MH-NJ:  AIXP link for N2MH\r\n'
+                     'HG-ME  :  AXIP link for HamGateME\r\nvhf    :  vhf 145.010 - 1200 baud port\r\n'
+                     'Available HFDD Ports:\r\nAvailable VARA Ports:\r\n\r\n>\r\n',
+                'N': 'CCEMA:WS1EC-15    CCERMS:WS1EC-10   CLMNOD:K3CLM-7\r\n*** 83 nodes displayed\r\n>\r\n',
+                'NR': 'routes\r\n>\r\n', 'J': 'heard\r\n>\r\n',
+                'I': 'JNOS version 2.0r-rc (Linux)\r\n\x1b[32;40mThis Linux system\r\n'
+                     'Kennebunk, Maine USA FN43SI\x1b[0m\r\nMore(N=no)? ',
+                '': 'The last line\r\n\r\n>\r\n'}}
+        started = nodemap.time.time()
+        _, network = self.run_network(nodes, {('WS1EC-15', 'C 1 KC1UIX-3'): 'KC1UIX-3'})
+        self.assertEqual([c for at, c in network.log if at == 'KC1UIX-3'], ['?', 'P', 'N', 'NR', 'J', 'I', '', 'BYE'])
+        self.assertLess(nodemap.time.time() - started, 150)
+        record = [n for k, n in self.saved['nodes'].items() if k.startswith('KC1UIX')][0]
+        self.assertEqual((record['type'], record['gridsquare'].upper()), ('JNOS', 'FN43SI'))
+        self.assertEqual(record['info'], 'JNOS version 2.0r-rc (Linux)\nThis Linux system\n'
+                                         'Kennebunk, Maine USA FN43SI\nThe last line')
+        self.assertEqual(record['applications'], ['BBS', 'BOFH', 'DX', 'GAMES', 'WX'])
+        self.assertEqual(record['commands'][:2] + record['commands'][-1:], ['Area', 'Kill', 'IHeard'])
+        self.assertEqual([(p['port_type'], p['frequency']) for p in record['ports']],
+                         [('ip', None), ('ip', None), ('rf', 145.01)])
+        self.assertEqual((record['raw_replies']['ROUTES'], record['raw_replies']['MHEARD']), ('routes', 'heard'))
+        self.assertIn('CCEMA', record['seen_aliases'])
+
     def test_node_without_ports_or_port_numbers(self):
         prompt = 'CAL:W1LH-6} '
         w1lh = {'?': prompt + 'Connect Info Nodes Routes Users MHeard Bye ADC\r\n',

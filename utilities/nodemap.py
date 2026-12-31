@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.13.0
+Version: 1.13.1
 """
 
-__version__ = '1.13.0'
+__version__ = '1.13.1'
 
 import sys
 import socket
@@ -1088,6 +1088,12 @@ PLAIN_REFUSAL_RE = re.compile(
 # version.c, by way of kissterm's nodes/data/jnos.toml).
 JNOS_PROMPT_RE = re.compile(
     r'^(?:Area: \S+ Current msg# \d+\.\s*)?(?:(?:[^,\s]+,)*\?,(?:[A-Z]{1,4},)*X(?:,Z)? >|(?:\S+:\S+ )?(?:Area: \S+ )?\(#\d+\) >)\s*$', re.MULTILINE)
+# The end of a reply once the node is known to be JNOS. KC1UIX-3 prompts with
+# a bare ">", which is too common to recognize JNOS by.
+JNOS_END_RE = re.compile(JNOS_PROMPT_RE.pattern + r'|^>\s*$', re.MULTILINE)
+# JNOS stops long text here until it gets a key. N ends it.
+JNOS_MORE_RE = re.compile(r'More\(N=no\)\?[ \t]*')
+ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 JNOS_BANNER_RE = re.compile(r'\(JNOS |\[JNOS-')
 
 # What JNOS calls the commands the crawler uses (JNOS User Manual, Appendix A).
@@ -1117,6 +1123,7 @@ class ReplyStream(object):
     def __init__(self):
         self.text = ''
         self.is_bpq = False
+        self.is_jnos = False
 
     def _replies(self):
         """[(position, name, text)], name None when the reply has no header."""
@@ -1910,9 +1917,10 @@ class NodeCrawler:
             if state != 'refused':
                 break
         if state == 'connected':
-            self.greeting = ''
             if i == len(path) - 1 and self._hop_kind(base) != 'BPQ':
-                self.greeting = self._hear_out(tn)
+                self.greeting = self._hear_out(tn, self.greeting)
+            else:
+                self.greeting = ''
         return state
 
     def _ask_way(self, tn, i, here, base, ssid):
@@ -1948,6 +1956,7 @@ class NodeCrawler:
                 if reply.group(1).lower() == 'connected to':
                     print("  Connected to {} ({:.0f}s)".format(reply.group(2).strip(), time.time() - started))
                     self._learn_connected(base, reply.group(2))
+                    self.greeting = text[reply.end():]      # can come in the same packet
                     return 'connected'
                 print("  {}".format(reply.group(0)[1:].strip()))
                 return 'refused'
@@ -1974,10 +1983,9 @@ class NodeCrawler:
             self.alias_to_call[match.group(1)] = match.group(2)
             self._set_call_to_alias(base, match.group(1), 'connected')
 
-    def _hear_out(self, tn, quiet=6, limit=30):
+    def _hear_out(self, tn, text='', quiet=6, limit=30):
         """Collect a node's greeting. Only for nodes not known to be BPQ, whose
         replies are not labeled and would be mixed up with it."""
-        text = ''
         started = last = time.time()
         while time.time() - started < limit and time.time() - last < (quiet if text else limit / 2):
             chunk = tn.read_very_eager()
@@ -2116,6 +2124,13 @@ class NodeCrawler:
                         stream.text += chunk.decode('ascii', errors='ignore')
                         if SESSION_ENDED_RE.search(response.decode('ascii', errors='ignore')):
                             break
+                        if stream.is_jnos:
+                            said = stream.text[sent_at:].replace('\r', '')
+                            if re.search(JNOS_MORE_RE.pattern + r'\Z', said):
+                                tn.write(b'\r')
+                                self._log('SEND', b'\r')
+                            elif re.search(r'(?:\A|\n)[^\n]*>\n?\Z', said) and JNOS_END_RE.search(said):
+                                break       # its prompt: nothing more is coming
                     continue
 
                 quiet_for = time.time() - last_growth
@@ -3151,6 +3166,21 @@ class NodeCrawler:
         self.call_to_alias[base_call] = alias
         return True
     
+    def _parse_jnos_ports(self, output):
+        """Ports of a JNOS node: "vhf    :  vhf 145.010 - 1200 baud port".
+
+        They have names, not numbers, so they are numbered in order. One with
+        no frequency is a link over the internet, however it is spelled
+        ("AIXP link for N2MH").
+        """
+        lines = re.findall(r'^(\S+)\s*:[ \t]+(\S.*)$', output.replace('\r', ''), re.MULTILINE)
+        ports = self._parse_ports('\n'.join(
+            '{} {}: {}'.format(number, name, text) for number, (name, text) in enumerate(lines, 1)))
+        for port in ports:
+            if not port['frequency']:
+                port.update(port_type='ip', is_rf=False)
+        return ports
+
     def _parse_ports(self, output):
         """
         Parse PORTS output to extract port details.
@@ -4166,6 +4196,7 @@ class NodeCrawler:
             said = self.greeting + help_output
             if JNOS_BANNER_RE.search(said) or JNOS_PROMPT_RE.search(said.replace('\r', '\n')):
                 kind = 'JNOS'
+                stream.is_jnos = True
             elif MAILBOX_RE.search(said):
                 kind = 'Mailbox'
             elif stream.is_bpq:
@@ -4179,10 +4210,14 @@ class NodeCrawler:
                 if kind == 'Mailbox':
                     return ''
                 if kind == 'JNOS':
-                    # How JNOS lays these out has not been seen yet. Keep the
-                    # text instead of guessing at the columns.
-                    reply = JNOS_PROMPT_RE.sub('', ask(JNOS_COMMANDS[name]).replace('\r', '\n')).strip()
-                    raw_replies[name] = reply
+                    # How JNOS lays out its routes and heard list has not been
+                    # seen yet. Keep the text instead of guessing at columns.
+                    reply = ask(JNOS_COMMANDS[name]).replace('\r', '')
+                    for clutter in (ANSI_RE, JNOS_MORE_RE, JNOS_END_RE):
+                        reply = clutter.sub('', reply)
+                    reply = reply.strip()
+                    if name != 'INFO':
+                        raw_replies[name] = reply
                     return reply if name in ('NODES', 'INFO') else ''
                 if (name == 'PORTS' and kind is None and {'NODES', 'ROUTES'} <= help_words
                         and 'PORTS' not in help_words):
@@ -4652,7 +4687,15 @@ class NodeCrawler:
             node_type = self._detect_node_type(
                 info_output, commands, (ports_output, nodes_output, routes_output, commands_output))
             if kind == 'JNOS':
-                node_type, commands, applications = 'JNOS', [], []
+                # Its help names the sysop's own services on an "Aliases:" line
+                node_type = 'JNOS'
+                commands = re.findall(r'[A-Za-z]+', ' '.join(
+                    re.findall(r'^(?:Mail|Gateway|File|General)\s*:(.*)$', help_output, re.MULTILINE)))
+                services = re.search(r'^Aliases:(.*)$', help_output, re.MULTILINE)
+                applications = services.group(1).split() if services else []
+                if re.search(r'^Mail\s*:', help_output, re.MULTILINE):
+                    applications.insert(0, 'BBS')
+                ports_list = self._parse_jnos_ports(raw_replies.get('PORTS', ''))
             if node_type == 'Mailbox':
                 applications = []
 
@@ -4717,6 +4760,9 @@ class NodeCrawler:
                         banner_ssid = candidate
                         if self.verbose:
                             print("  Extracted banner SSID from prompt: {}".format(banner_ssid))
+
+            if not primary_alias and kind == 'JNOS':
+                primary_alias = self.call_to_alias.get(base_callsign)   # "Connected to BBSUIX:KC1UIX-3"
 
             # Fallback: Use first own_aliases entry (unreliable - dict order may be wrong)
             if not primary_alias and own_aliases:
