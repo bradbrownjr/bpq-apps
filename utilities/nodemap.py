@@ -47,10 +47,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.11.1
+Version: 1.11.2
 """
 
-__version__ = '1.11.1'
+__version__ = '1.11.2'
 
 import sys
 import socket
@@ -1061,6 +1061,69 @@ MAILBOX_RE = re.compile(r'ENTER COMMAND:\s+B,J,K,L|\[AEA PK-', re.IGNORECASE)
 
 # "CCEMA:WS1EC-15}" or "N1LJK-15}", the prompt a BPQ node starts each reply with.
 NODE_PROMPT_RE = re.compile(r'^\s*(?:\w+:)?\w+(?:-\d+)?\}', re.MULTILINE)
+
+# The end of every BPQ node's reply to "?".
+BPQ_HELP_RE = re.compile(r'\bCONNECT BYE INFO NODES\b')
+
+# Replies that are about a connection or a mistake, never a node's INFO.
+NOT_INFO_RE = re.compile(r'(?:Connected to|Failure with|Busy from|Invalid command)\b', re.IGNORECASE)
+
+
+class ReplyStream(object):
+    """Everything a node has sent this session, matched to what was asked.
+
+    Over a slow path a reply can arrive after its command was given up on.
+    Taken in order of arrival, every later command then gets the reply to an
+    earlier one: K1LX-15's heard list was stored as its applications. A BPQ
+    node starts each reply with its prompt and, for all but INFO, a header
+    that names the command.
+    """
+
+    def __init__(self):
+        self.text = ''
+        self.is_bpq = False
+
+    def _replies(self):
+        """[(position, name, text)], name None when the reply has no header."""
+        starts = list(NODE_PROMPT_RE.finditer(self.text))
+        replies = []
+        for i, prompt in enumerate(starts):
+            end = starts[i + 1].start() if i + 1 < len(starts) else len(self.text)
+            body = self.text[prompt.end():end]
+            header = (body.strip().splitlines() or [''])[0].strip()
+            name = None
+            if BPQ_HELP_RE.search(body):
+                name = '?'
+            elif header in ('Ports', 'Nodes', 'Routes'):
+                name = header.upper()
+            elif header.startswith('Heard List for Port '):
+                name = 'MHEARD ' + header.split()[-1]
+            replies.append((prompt.start(), name, self.text[prompt.start():end].lstrip()))
+        return replies
+
+    def reply_to(self, command, sent_at):
+        """The reply to a command sent when text was sent_at long, or None.
+
+        Nodes that are not BPQ do not label their replies, so for them it is
+        whatever arrived after the command.
+        """
+        replies = self._replies()
+        # Only BPQ sends these. A Kantronics node has a similar prompt.
+        self.is_bpq = self.is_bpq or any(
+            name and (name in ('?', 'PORTS') or name.startswith('MHEARD')) for _, name, _ in replies)
+        if not self.is_bpq:
+            return self.text[sent_at:] or None
+        for position, name, text in reversed(replies):
+            if name == command:
+                return text
+            if name is None and position >= sent_at:
+                body = NODE_PROMPT_RE.sub('', text, count=1).strip()
+                if body.startswith('Invalid command'):
+                    return text
+                if command == 'INFO' and body and not NOT_INFO_RE.match(body):
+                    return text
+        return None
+
 
 # "IP" only counts as a word of its own, so "Dipole" and "equipment" stay RF.
 IP_PORT_RE = re.compile(r'TELNET|AX/?IP|AX/?UDP|TCP|UDP|(?<![A-Z])IP(?![A-Z])')
@@ -2208,7 +2271,8 @@ class NodeCrawler:
             colored_print("Error connecting: {}".format(e), Colors.RED)
             return None
     
-    def _send_command(self, tn, command, wait_for=b'>', timeout=5, expect_content=None):
+    def _send_command(self, tn, command, wait_for=b'>', timeout=5, expect_content=None,
+                      stream=None, patience=None):
         """Send command and read response with timeout protection.
         
         Args:
@@ -2217,9 +2281,14 @@ class NodeCrawler:
             wait_for: Prompt to wait for (default: >)
             timeout: Read timeout in seconds
             expect_content: Optional string that should appear in response for validation
+            stream: ReplyStream of this session, to return only the reply that
+                belongs to this command
+            patience: With stream, how long to wait once the node is known to
+                be BPQ and so certain to answer
         
         Returns:
-            Decoded response string
+            Decoded response string. With stream, None if a BPQ node did not
+            answer this command.
         """
         response = b''
         try:
@@ -2259,10 +2328,12 @@ class NodeCrawler:
 
             start_time = time.time()
             last_growth = start_time
+            sent_at = len(stream.text) if stream else 0
 
             while True:
                 elapsed = time.time() - start_time
-                if elapsed >= timeout:
+                limit = patience if stream and stream.is_bpq and patience else timeout
+                if elapsed >= limit:
                     break
 
                 chunk = tn.read_very_eager()
@@ -2270,9 +2341,17 @@ class NodeCrawler:
                     self._log('RECV', chunk)
                     response += chunk
                     last_growth = time.time()
+                    if stream:
+                        stream.text += chunk.decode('ascii', errors='ignore')
+                        if SESSION_ENDED_RE.search(response.decode('ascii', errors='ignore')):
+                            break
                     continue
 
                 quiet_for = time.time() - last_growth
+                if stream and response and stream.reply_to(command, sent_at) is None:
+                    # Late reply to an earlier command. This one's is coming.
+                    time.sleep(poll_interval)
+                    continue
                 if response and quiet_for >= quiet_window:
                     break
 
@@ -2294,6 +2373,12 @@ class NodeCrawler:
                 self.session_lost = True
                 print("    Session ended during {} command".format(command))
                 return decoded[:ended.start()]
+
+            if stream:
+                reply = stream.reply_to(command, sent_at)
+                if reply is None and stream.is_bpq:
+                    return None
+                decoded = reply or ''
             
             # Validate response content if expected
             if expect_content and expect_content.lower() not in decoded.lower():
@@ -2584,6 +2669,12 @@ class NodeCrawler:
         if node.get('type') == 'Mailbox' or MAILBOX_RE.search(text):
             node['type'] = 'Mailbox'
             node['applications'] = []
+        # A late heard list taken for the reply to "?". The replies before it
+        # were lost, so this was not a complete crawl either.
+        if (node.get('commands') or [])[1:3] == ['Heard', 'List']:
+            node['applications'] = []
+            node['commands'] = []
+            node['partial'] = True
 
     def _load_existing_data(self, filename):
         """Load existing nodemap data if available."""
@@ -3520,7 +3611,8 @@ class NodeCrawler:
             # Include if not a standard command
             elif cmd_upper not in standard_commands:
                 # Exclude node prompts (contain ':' or '}' like "CCEMA:WS1EC-15}")
-                if ':' not in cmd and '}' not in cmd:
+                # and call signs, which are never application names
+                if ':' not in cmd and '}' not in cmd and not re.match(r'^[A-Z0-9]+-\d+$', cmd):
                     applications.append(cmd)
         
         return commands, applications
@@ -4211,12 +4303,22 @@ class NodeCrawler:
                 Without this every later command reads back empty and the
                 node is stored as a complete crawl that found nothing.
                 """
-                reply = self._send_command(tn, command, timeout=cmd_timeout, **kwargs)
-                if self.session_lost:
+                if command == '?' and stream.is_bpq:
+                    # Already answered at the start; don't spend airtime on it
+                    reply = stream.reply_to(command, len(stream.text))
+                    if reply:
+                        return reply
+                patience = max(cmd_timeout, min(cmd_timeout * 3, operation_deadline - time.time()))
+                reply = self._send_command(tn, command, timeout=cmd_timeout,
+                                           stream=stream, patience=patience, **kwargs)
+                if self.session_lost or reply is None:
+                    # Replies arrive in order, so if this one never came
+                    # neither will the next.
                     raise SessionLost(command)
                 return reply
 
             self.session_lost = False
+            stream = ReplyStream()
             
             # Inter-command delay scales with hop count
             # Over multi-hop RF, need time for responses to fully arrive

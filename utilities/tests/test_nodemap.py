@@ -187,6 +187,70 @@ class CrawlTest(NodemapTest):
         self.assertTrue(record['last_crawled'])
 
 
+class SlowNode(FakeNode):
+    """Answers in order, each reply a set time after its command."""
+
+    def __init__(self, reply, delay, banner=''):
+        FakeNode.__init__(self, reply)
+        self.delay = delay
+        self.due = [(0, banner)] if banner else []
+
+    def write(self, data):
+        command = data.decode().strip()
+        self.sent.append(command)
+        self.due.append((nodemap.time.time() + self.delay(command), self.reply(command)))
+
+    def read_very_eager(self):
+        data = ''
+        while self.due and self.due[0][0] <= nodemap.time.time():
+            data += self.due.pop(0)[1]
+        return data.encode()
+
+
+class LateReplyTest(NodemapTest):
+
+    def assertCompleteCrawl(self, record):
+        self.assertIs(record['partial'], False)
+        self.assertEqual([p['number'] for p in record['ports']], [1, 9])
+        self.assertEqual(record['applications'], ['BBS', 'CHAT'])
+        self.assertEqual(record['alias'], 'BURG')
+        self.assertEqual(record['neighbors'], ['KC1JMH'])
+        self.assertEqual(record['direct_routes']['KC1JMH']['quality'], 200)
+        self.assertIn('Phippsburg', record['info'])
+
+    def test_first_reply_later_than_the_command_timeout(self):
+        # 2 hops: a command is given 60s
+        node = SlowNode(bpq, lambda command: 70)
+        self.assertCompleteCrawl(self.crawl('KS1R-15', node))
+        self.assertEqual(node.sent.count('?'), 1)
+
+    def test_welcome_text_is_not_the_reply_to_the_first_command(self):
+        node = SlowNode(bpq, lambda command: 40,
+                        banner='Node - Phippsburg, ME  FN53CT \r\nUse "?" for commands and "I" for info.\r\n')
+        self.assertCompleteCrawl(self.crawl('KS1R-15', node))
+
+    def test_reply_that_never_comes_makes_the_crawl_partial(self):
+        node = FakeNode(lambda command: '' if command == 'ROUTES' else bpq(command))
+        record = self.crawl('KS1R-15', node)
+        self.assertIs(record['partial'], True)
+        self.assertEqual(len(record['ports']), 2)
+        self.assertNotIn('KS1R', self.crawler.freshly_crawled)
+        self.assertEqual(node.sent[-2:], ['ROUTES', 'BYE'])
+
+    def test_unknown_command_is_an_answer(self):
+        def reply(command):
+            return ('BURG:KS1R-15} Invalid command - Enter ? for command list\r\n'
+                    if command.startswith('MHEARD') else bpq(command))
+        record = self.crawl('KS1R-15', FakeNode(reply))
+        self.assertIs(record['partial'], False)
+
+    def test_stored_heard_list_is_not_commands(self):
+        node = {'type': 'BPQ', 'partial': False, 'applications': ['Heard', 'Port', 'WD1O-14'],
+                'commands': ['LLNWDB:K1LX-15}', 'Heard', 'List', 'Port', 'WD1O-14']}
+        self.crawler._tidy_record(node)
+        self.assertEqual((node['applications'], node['commands'], node['partial']), ([], [], True))
+
+
 class RouteTest(NodemapTest):
 
     NODES = {
