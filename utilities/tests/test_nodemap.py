@@ -223,6 +223,27 @@ class CrawlTest(NodemapTest):
         for key in ('W1ZE-1', 'N1QFY-15'):      # heard as a user, and a connect that failed
             self.assertEqual((after[key]['status'], after[key]['last_seen']), ('stale', old))
 
+    def test_x1j4_menu_is_not_a_list_of_applications(self):
+        # W1LH-6, live session 2026-12-31
+        reply = ('CAL:W1LH-6} Invalid Command - Choose from :\r\n'
+                 'Connect CQ Bye Help Info Nodes Routes Talk Stats Host BBS DXcluster MHeard \r\n'
+                 'Users Quit IProute ARP Adc \r\n')
+        commands, applications = self.crawler._parse_commands(reply)
+        self.assertEqual(applications, [])
+        self.assertEqual((commands[0], commands[-1]), ('Connect', 'Adc'))
+        saved = {'commands': ['CAL:W1LH-6}', 'Invalid', 'Command', 'Choose', 'Connect', 'BBS'],
+                 'applications': ['Invalid', 'Command', 'Choose', 'BBS', 'DXcluster']}
+        self.crawler._tidy_record(saved)
+        self.assertEqual((saved['applications'], saved['commands']), ([], ['CAL:W1LH-6}', 'Connect', 'BBS']))
+
+    def test_our_own_call_is_not_a_node_heard(self):
+        self.crawler.username = 'kc1jmh'
+        self.crawler.last_heard = {'KC1JMH': 0, 'W1LH': 0}
+        old = '2026-08-26 10:26:27'
+        for key, status in (('KC1JMH-15', 'stale'), ('W1LH-6', 'online')):
+            node = self.crawler._apply_temporal_fields(key, {'last_seen': old})
+            self.assertEqual((node['status'], node['last_seen'] == old), (status, status == 'stale'))
+
     def test_history_is_kept_per_base_call(self):
         self.crawler._load_history({'K1WJY-10': {'last_seen': '2026-08-21 01:01:26'}})
         self.crawler._record_crawl_result('K1WJY-10', True)

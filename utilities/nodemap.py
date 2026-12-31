@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.15.2
+Version: 1.15.3
 """
 
-__version__ = '1.15.2'
+__version__ = '1.15.3'
 
 import sys
 import contextlib
@@ -2621,6 +2621,11 @@ class NodeCrawler:
         if node.get('type') == 'Mailbox' or MAILBOX_RE.search(text):
             node['type'] = 'Mailbox'
             node['applications'] = []
+        # X1J4's "Invalid Command - Choose from" read as names, see _parse_commands
+        if {'Invalid', 'Choose'} <= set(c for c in (node.get('commands') or []) if isinstance(c, str)):
+            node['commands'] = [c for c in node['commands'] if c not in ('Invalid', 'Command', 'Choose')]
+            node['applications'] = [a for a in node.get('applications') or []
+                                    if a not in ('Invalid', 'Command', 'Choose', 'BBS', 'DXcluster')]
         # A late heard list taken for the reply to "?". The replies before it
         # were lost, so this was not a complete crawl either.
         if (node.get('commands') or [])[1:3] == ['Heard', 'List']:
@@ -4058,6 +4063,12 @@ class NodeCrawler:
             - applications: Subset that are actual applications (BBS, CHAT, RMS, etc.)
         """
         commands = []
+        # X1J4 answers "?" with "Invalid Command - Choose from :" and its list.
+        # BBS and DXcluster there are shortcuts to a station the sysop may have
+        # set, not services (User Guide for TheNet X-1J release 4).
+        is_x1j4 = 'Choose from' in output
+        if is_x1j4:
+            output = output.split('Choose from', 1)[1]
         lines = output.split('\n')
         
         for line in lines:
@@ -4108,6 +4119,8 @@ class NodeCrawler:
         applications = []
         for cmd in commands:
             cmd_upper = cmd.upper()
+            if is_x1j4 and cmd_upper in ('BBS', 'DXCLUSTER'):
+                continue
             # Always include builtins
             if cmd_upper in builtin_apps:
                 applications.append(cmd)
@@ -4524,6 +4537,11 @@ class NodeCrawler:
             if reason:
                 self.crawl_failures[_base_call(callsign)] = reason
 
+    def _heard_ago(self, base):
+        """Seconds since anyone heard a call, None if nobody did, or if it is
+        the call we are logged in with: that was us, not a node."""
+        return None if base == _base_call((self.username or '').upper()) else self.last_heard.get(base)
+
     def _node_status(self, callsign, node):
         """Derive online/stale/offline for one node.
 
@@ -4539,7 +4557,7 @@ class NodeCrawler:
         if base in self.freshly_crawled or base in self.answered:
             return 'online'
 
-        heard = self.last_heard.get(base)
+        heard = self._heard_ago(base)
         if heard is not None and heard <= self.RECENT_HEARD_SECONDS:
             return 'online'
 
@@ -4572,7 +4590,7 @@ class NodeCrawler:
         # last_seen means "most recent evidence this station exists", which
         # includes being heard by somebody else even when we never reached it.
         last_seen = history.get('last_seen') or node.get('last_seen')
-        heard = self.last_heard.get(base)
+        heard = self._heard_ago(base)
         # A node can reach here with genuinely nothing behind it: known only
         # because some OTHER node's ROUTES table mentions it as a neighbor
         # (see export_json's phantom-node stub), never attempted, never
