@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.15.1
+Version: 1.15.2
 """
 
-__version__ = '1.15.1'
+__version__ = '1.15.2'
 
 import sys
 import contextlib
@@ -1883,6 +1883,8 @@ class NodeCrawler:
                     return kind
         return 'Unknown'
 
+    GIVEN_ROUTE_TRIES = 3       # connects per hop with --via
+
     def _hop(self, tn, path, i):
         """Connect from path[i-1] to path[i].
 
@@ -1957,6 +1959,7 @@ class NodeCrawler:
             commands.append(command)
 
         state = 'refused'
+        tries = 1
         while commands:
             command = commands.pop(0)
             # On a given route there is nothing else to try, so wait longer
@@ -1965,6 +1968,12 @@ class NodeCrawler:
                 break
             if '!' in command and self.refusal == 'invalid':
                 commands.insert(0, command.replace('!', ''))    # BPQ too old for it
+            elif self.given_route and self.refusal == 'failure with' and tries < self.GIVEN_ROUTE_TRIES:
+                # W1DTX-7 to AB1KI-15 took a second try, 2026-12-31. The node
+                # gives up by itself, so waiting longer would not have helped.
+                tries += 1
+                print("  Trying again ({} of {})".format(tries, self.GIVEN_ROUTE_TRIES))
+                commands.insert(0, command)
         if state == 'connected':
             reached = self._hop_kind(base)
             # KC1UIX-3 did not answer a connect sent before its greeting was out
@@ -8333,8 +8342,8 @@ def main():
         print("              prompts, stopping at the first that fails: -c A-15 -c B-15")
         print("       --via CALL[,CALL...]")
         print("              Go to the -c node through these nodes, in this order, and try")
-        print("              no other way. Each only has to have the next one in its NODES")
-        print("              list or ROUTES. Example: -c W1DTX-7 --via W1BKW-15,KY2D-15")
+        print("              no other way. A hop that fails is tried 3 times. Each node only")
+        print("              needs the next one in its NODES or ROUTES. Example: -c W1DTX-7 --via W1BKW-15,KY2D-15")
         print("")
         print("       --force-ssid BASE FULL")
         print("              Force SSID mapping (can be used multiple times).")

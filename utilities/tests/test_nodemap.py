@@ -871,12 +871,25 @@ class NetworkTest(NodemapTest):
             crawler, network = self.run_network(nodes, links, keep, target=target)
             self.assertIn(target.split('-')[0], crawler.freshly_crawled)
             self.assertEqual(self.dials(network), way + more)
+        # The second try works
+        answers = ['NODE:W1DTX-7} Failure with AB1KI-15\r\n']
+        def second_time(session):
+            if answers:
+                session.pending += answers.pop()
+            else:
+                session.at = 'AB1KI-15'
+                session.pending += 'NODE:W1DTX-7} Connected to AB1KI-15\r\n'
+        crawler, network = self.run_network(
+            nodes, {k: second_time if k[0] == 'W1DTX-7' else v for k, v in links.items()},
+            keep, target='AB1KI-15')
+        self.assertEqual(self.dials(network), way + [('W1DTX-7', 'C 1 !AB1KI-15')] * 2)
+        self.assertIn('AB1KI', crawler.freshly_crawled)
         # Known from now on
         self.assertRegex(self.quiet(crawler.paths_report, self.saved['nodes'], 'AB1KI'),
                          r'KY2D-15    C W1DTX-7 +node list +worked')
         del links[('KY2D-15', 'C W1DTX-7')]
         crawler, network = self.run_network(nodes, links, keep, target='AB1KI-15')
-        self.assertEqual(self.dials(network), way)
+        self.assertEqual(self.dials(network), way[:1] + way[1:] * 3)
         self.assertNotIn('AB1KI', crawler.freshly_crawled)
 
     def test_node_sharing_a_call_is_reached_past_the_other(self):
