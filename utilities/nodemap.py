@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.13.1
+Version: 1.13.2
 """
 
-__version__ = '1.13.1'
+__version__ = '1.13.2'
 
 import sys
 import socket
@@ -1675,7 +1675,24 @@ class NodeCrawler:
                                   patience=max(timeout, hops * 100)) or ''
 
     def _login(self):
-        """Log in to this station's own node. Returns the connection or None."""
+        """Log in to this station's own node, asking again after a typo.
+
+        Exits if it cannot. That says nothing about the node being crawled, so
+        it must not be recorded as a failure to reach it.
+        """
+        asked = self.username is None or self.password is None
+        for _ in range(3):
+            tn = self._try_login()
+            if tn is not None:
+                return tn
+            if not asked or self.silent_mode:
+                break
+            self.username = self.password = None
+        colored_print("Could not log in to the local node. Nothing was crawled.", Colors.RED)
+        sys.exit(1)
+
+    def _try_login(self):
+        """One login attempt. Returns the connection, or None if refused."""
         print("  Connecting to localhost:{}...".format(self.port))
         tn = telnetlib.Telnet(self.host, self.port, self.timeout)
         
@@ -1713,8 +1730,9 @@ class NodeCrawler:
             
             # Check for authentication errors
             response_lower = response.lower()
-            if 'invalid' in response_lower or 'unknown' in response_lower or 'bad' in response_lower:
-                print("  Authentication failed: invalid username")
+            # BPQ does not say a username is wrong, it asks for it again
+            if any(word in response_lower for word in ('invalid', 'unknown', 'bad', 'user:', 'callsign:')):
+                print("  No such username: {}".format(self.username))
                 tn.close()
                 return None
             
@@ -1734,7 +1752,7 @@ class NodeCrawler:
                     auth_response = tn.read_until(b'>', timeout=5).decode('ascii', errors='ignore')
                     self._log('RECV', auth_response.encode('ascii'))
                     auth_lower = auth_response.lower()
-                    if 'invalid' in auth_lower or 'incorrect' in auth_lower or 'failed' in auth_lower:
+                    if any(word in auth_lower for word in ('invalid', 'incorrect', 'failed', 'password:', 'user:')):
                         print("  Authentication failed: incorrect password")
                         tn.close()
                         return None

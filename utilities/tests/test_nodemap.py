@@ -5,6 +5,7 @@ Run from the repo root:  python3 -m unittest discover -s utilities/tests
 """
 
 import contextlib
+import getpass
 import io
 import json
 import os
@@ -681,8 +682,11 @@ class FakeSession(object):
     def write(self, data):
         command = data.decode().strip()
         if self.stage != 'node':
-            self.stage, self.pending = (
-                ('password', 'password:') if self.stage == 'login' else ('node', 'de WS1EC-15>'))
+            # As BPQ does it: a wrong name or password is asked for again
+            if self.stage == 'login':
+                self.stage, self.pending = ('password', 'password:') if command == 'TEST' else ('login', 'user:')
+            else:
+                self.stage, self.pending = ('node', 'de WS1EC-15>') if command == 'test' else ('password', 'password:')
             return
         self.network.log.append((self.at, command))
         prompt = 'NODE:{}}} '.format(self.at)
@@ -785,6 +789,31 @@ class NetworkTest(NodemapTest):
         self.assertEqual(self.dials(network), [
             ('WS1EC-15', 'C 1 KS1R-15'), ('KS1R-15', 'C 1 AB1KI-15'),
             ('KS1R-15', 'C 1 N1QFY-15'), ('N1QFY-15', 'C 1 AB1KI-15')])
+
+    def login(self, answers, silent=False):
+        """Log in, typing the answers. Returns (crawler, connection)."""
+        crawler = self.new_crawler()
+        crawler.silent_mode = silent
+        if silent:
+            crawler.username, crawler.password = answers
+        answers = list(answers)
+        old = nodemap.telnetlib, getpass.getpass
+        nodemap.telnetlib = FakeNetwork({}, {})
+        nodemap.input = getpass.getpass = lambda _prompt: answers.pop(0)
+        try:
+            return crawler, self.quiet(crawler._connect_to_node, [])
+        finally:
+            nodemap.telnetlib, getpass.getpass = old
+            del nodemap.input
+
+    def test_mistyped_login_is_asked_for_again(self):
+        crawler, tn = self.login(['TSET', 'TEST', 'wrong', 'TEST', 'test'])
+        self.assertEqual((crawler.username, tn.stage), ('TEST', 'node'))
+
+    def test_failed_login_stops_the_run(self):
+        for answers, silent in ((['A', 'B', 'C'], False), (['A', 'test'], True), (['TEST', 'no'], True)):
+            with self.assertRaises(SystemExit):
+                self.login(answers, silent)
 
     def test_station_not_heard_for_days_is_not_dialed(self):
         for heard in ('AB1KI-15  {}\r\nN1QFY-15  {}\r\n'.format(self.OLD, self.FRESH),
