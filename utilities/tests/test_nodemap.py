@@ -649,5 +649,241 @@ class OwnNodeTest(NodemapTest):
         self.assertEqual(crawler.node_route_ports['N1QFY'], {'AB1KI': 2})
 
 
+class FakeNetwork(object):
+    """A telnet connection into a small packet network.
+
+    nodes: {call: {command: reply}}. links: {(from, connect command): to},
+    where to is a call, or the text the node answers when it cannot connect.
+    """
+
+    def __init__(self, nodes, links, start='WS1EC-15'):
+        self.nodes, self.links, self.start = nodes, links, start
+        self.log = []
+        self.logins = 0
+
+    def Telnet(self, *_args):
+        self.logins += 1
+        return FakeSession(self)
+
+
+class FakeSession(object):
+
+    def __init__(self, network):
+        self.network = network
+        self.at = network.start
+        self.pending = 'user:'
+        self.stage = 'login'
+        self.sock = self
+
+    def settimeout(self, _seconds):
+        pass
+
+    def write(self, data):
+        command = data.decode().strip()
+        if self.stage != 'node':
+            self.stage, self.pending = (
+                ('password', 'password:') if self.stage == 'login' else ('node', 'de WS1EC-15>'))
+            return
+        self.network.log.append((self.at, command))
+        prompt = 'NODE:{}}} '.format(self.at)
+        if command.startswith('C '):
+            to = self.network.links.get((self.at, command), 'Failure with ' + command.split()[-1])
+            if to is None:
+                return
+            if to in self.network.nodes:
+                self.pending += '{}Connected to {}\r\n'.format(prompt, to)
+                self.at = to
+                self.pending += self.network.nodes[to].get('welcome', '')
+            else:
+                self.pending += '{}{}\r\n'.format(prompt, to)
+            return
+        self.pending += self.network.nodes[self.at].get(command, '')
+
+    def read_very_eager(self):
+        data, self.pending = self.pending.encode(), ''
+        return data
+
+    def read_until(self, _text, timeout=None):
+        return self.read_very_eager()
+
+    def close(self):
+        pass
+
+
+def bpq_node(call, routes='', heard='', nodes=''):
+    prompt = 'NODE:{}}} '.format(call)
+    return {
+        '?': prompt + 'BBS CONNECT BYE INFO NODES PORTS ROUTES USERS MHEARD\r\n',
+        'PORTS': prompt + 'Ports\r\n  1 145.01 MHz @ 1200 Baud\r\n',
+        'NODES': prompt + 'Nodes\r\n' + nodes,
+        'ROUTES': prompt + 'Routes\r\n' + routes,
+        'MHEARD 1': prompt + 'Heard List for Port 1\r\n' + heard,
+        'INFO': prompt + 'Test node ' + call + '\r\n',
+        # Says "connected to", and must not be taken for the answer to a connect
+        'welcome': 'You are now connected to a busy node. Use ? for help\r\n'}
+
+
+JNOS_MENU = 'Area: kc1jmh Current msg# 0.\r\n?,A,B,C,H,I,J,N,NR,P,X >\r\n'
+
+
+class NetworkTest(NodemapTest):
+    """The real connect code, against simulated nodes."""
+
+    FRESH, OLD = '00:01:00:00', '09:00:00:00'
+
+    def run_network(self, nodes, links, saved=None, mobile=False, target=None, hops=5):
+        network = FakeNetwork(nodes, links)
+        if saved:
+            with open('nodemap.json', 'w') as f:
+                json.dump({'nodes': saved, 'connections': []}, f)
+        crawler = self.new_crawler()
+        crawler.own_ssid = 'WS1EC-15'
+        crawler.username, crawler.password = 'TEST', 'test'
+        crawler.mobile, crawler.max_hops = mobile, hops
+        old, nodemap.telnetlib = nodemap.telnetlib, network
+        try:
+            if target:
+                crawler.cli_forced_ssids = {target.split('-')[0]: target}
+            self.output = io.StringIO()
+            with contextlib.redirect_stdout(self.output):
+                crawler.crawl_network(forced_target=target.split('-')[0] if target else None)
+                crawler.export_json('nodemap.json', merge=True)
+        finally:
+            nodemap.telnetlib = old
+        with open('nodemap.json') as f:
+            self.saved = json.load(f)
+        return crawler, network
+
+    def dials(self, network):
+        return [entry for entry in network.log if entry[1].startswith('C ')]
+
+    SAVED = {
+        'WS1EC-15': {'type': 'BPQ', 'commands': ['BBS'], 'direct_routes': {'KS1R': {'quality': 200, 'port': 1}},
+                     'neighbors': ['KS1R'], 'heard_on_ports': [['KS1R', 1]], 'netrom_ssids': {'KS1R': 'KS1R-15'}},
+        'KS1R-15': {'type': 'BPQ', 'commands': ['BBS'], 'neighbors': ['AB1KI', 'N1QFY'],
+                    'direct_routes': {'AB1KI': {'quality': 240, 'port': 1}, 'N1QFY': {'quality': 200, 'port': 1}},
+                    'heard_on_ports': [['AB1KI', 1], ['N1QFY', 1]]},
+        'N1QFY-15': {'type': 'BPQ', 'commands': ['BBS'], 'neighbors': ['AB1KI'],
+                     'direct_routes': {'AB1KI': {'quality': 200, 'port': 1}}, 'heard_on_ports': [['AB1KI', 1]]},
+        'AB1KI-15': {'type': 'BPQ', 'commands': ['BBS'], 'neighbors': []}}
+
+    def nodes(self, ks1r_heard):
+        return {
+            'WS1EC-15': bpq_node('WS1EC-15', '> 1 KS1R-15 200 4!\r\n', 'KS1R-15  ' + self.FRESH + '\r\n'),
+            'KS1R-15': bpq_node('KS1R-15', heard=ks1r_heard),
+            'N1QFY-15': bpq_node('N1QFY-15', heard='AB1KI-2  ' + self.FRESH + '\r\n'),
+            'AB1KI-15': bpq_node('AB1KI-15')}
+
+    LINKS = {('WS1EC-15', 'C 1 KS1R-15'): 'KS1R-15', ('KS1R-15', 'C 1 N1QFY-15'): 'N1QFY-15',
+             ('N1QFY-15', 'C 1 AB1KI-15'): 'AB1KI-15'}
+
+    def test_refused_hop_goes_on_from_the_same_node(self):
+        heard = 'AB1KI-15  {0}\r\nN1QFY-15  {0}\r\n'.format(self.FRESH)
+        crawler, network = self.run_network(self.nodes(heard), self.LINKS, self.SAVED, target='AB1KI-15')
+        self.assertIn('AB1KI', crawler.freshly_crawled)
+        self.assertEqual(network.logins, 1)
+        self.assertEqual(self.dials(network), [
+            ('WS1EC-15', 'C 1 KS1R-15'), ('KS1R-15', 'C 1 AB1KI-15'),
+            ('KS1R-15', 'C 1 N1QFY-15'), ('N1QFY-15', 'C 1 AB1KI-15')])
+
+    def test_station_not_heard_for_days_is_not_dialed(self):
+        for heard in ('AB1KI-15  {}\r\nN1QFY-15  {}\r\n'.format(self.OLD, self.FRESH),
+                      'N1QFY-15  {}\r\nW1ZE-1  {}\r\n'.format(self.FRESH, self.OLD)):
+            crawler, network = self.run_network(self.nodes(heard), self.LINKS, self.SAVED, target='AB1KI-15')
+            self.assertNotIn(('KS1R-15', 'C 1 AB1KI-15'), network.log)
+            self.assertIn('AB1KI', crawler.freshly_crawled)
+
+    def test_short_heard_list_does_not_rule_a_station_out(self):
+        crawler, network = self.run_network(
+            self.nodes('N1QFY-15  {}\r\n'.format(self.FRESH)), self.LINKS, self.SAVED, target='AB1KI-15')
+        self.assertIn(('KS1R-15', 'C 1 AB1KI-15'), network.log)
+
+    def test_never_dialed_is_not_a_failure(self):
+        nodes = self.nodes('AB1KI-15  {}\r\n'.format(self.OLD))
+        saved = json.loads(json.dumps(self.SAVED))
+        saved['KS1R-15']['direct_routes'].pop('N1QFY')
+        saved['KS1R-15']['neighbors'] = ['AB1KI']
+        crawler, network = self.run_network(nodes, self.LINKS, saved, target='AB1KI-15')
+        self.assertEqual(len(self.dials(network)), 1)
+        self.assertIn('last heard it 9 days ago', self.output.getvalue())
+        self.assertEqual(crawler.node_history.get('AB1KI', {}).get('consecutive_failures', 0), 0)
+        self.assertEqual(crawler.failed, {'AB1KI'})
+
+    def test_no_answer_does_not_reuse_the_connection(self):
+        links = dict(self.LINKS)
+        links[('KS1R-15', 'C 1 AB1KI-15')] = None
+        heard = 'AB1KI-15  {0}\r\nN1QFY-15  {0}\r\n'.format(self.FRESH)
+        crawler, network = self.run_network(self.nodes(heard), links, self.SAVED, target='AB1KI-15')
+        self.assertEqual(network.logins, 2)
+        self.assertIn('AB1KI', crawler.freshly_crawled)
+
+    def test_station_heard_through_a_digipeater(self):
+        nodes = {'WS1EC-15': bpq_node('WS1EC-15', heard='K1WJY-10  {}    via W1KRP-7*\r\n'.format(self.FRESH)),
+                 'K1WJY-10': bpq_node('K1WJY-10')}
+        self.run_network(nodes, {})
+        own = [n for k, n in self.saved['nodes'].items() if k.startswith('WS1EC')][0]
+        self.assertEqual(own['neighbors'], [])
+        self.assertEqual(own['heard_via']['K1WJY'], {'call': 'K1WJY-10', 'port': 1, 'digis': ['W1KRP-7']})
+        crawler, network = self.run_network(
+            nodes, {('WS1EC-15', 'C 1 K1WJY-10 V W1KRP-7'): 'K1WJY-10'}, target='K1WJY-10')
+        self.assertIn('K1WJY', crawler.freshly_crawled)
+
+    def test_used_digipeaters(self):
+        self.assertEqual(nodemap._used_digis('W1KRP-7,N1DP-7*,X'), ['W1KRP-7', 'N1DP-7'])
+        self.assertEqual(nodemap._used_digis('W1KRP-7'), [])
+
+    def test_jnos_gets_its_own_commands(self):
+        replies = {'welcome': 'Welcome,\r\nto the kc1uix TCP/IP Mailbox (JNOS 2.0p).\r\n' + JNOS_MENU,
+                   '?': 'area bye connect\r\n' + JNOS_MENU, 'P': 'ax0 145.01\r\n' + JNOS_MENU,
+                   'N': 'CCEMA:WS1EC-15  BKWNDE:W1BKW-15\r\n' + JNOS_MENU, 'NR': 'some routes\r\n' + JNOS_MENU,
+                   'J': 'some stations\r\n' + JNOS_MENU, 'I': 'JNOS in Maine\r\n' + JNOS_MENU}
+        nodes = {'WS1EC-15': bpq_node('WS1EC-15', '> 1 KC1UIX-3 192 1!\r\n', 'KC1UIX-3  ' + self.FRESH + '\r\n'),
+                 'KC1UIX-3': replies}
+        crawler, network = self.run_network(nodes, {('WS1EC-15', 'C 1 KC1UIX-3'): 'KC1UIX-3'})
+        self.assertEqual([c for at, c in network.log if at == 'KC1UIX-3'], ['?', 'P', 'N', 'NR', 'J', 'I', 'BYE'])
+        record = [n for k, n in self.saved['nodes'].items() if k.startswith('KC1UIX')][0]
+        self.assertEqual((record['type'], record['info'], record['applications']), ('JNOS', 'JNOS in Maine', []))
+        self.assertEqual(record['raw_replies']['ROUTES'], 'some routes')
+        self.assertEqual(crawler._hop_kind('KC1UIX'), 'JNOS')
+
+    def test_node_without_ports_or_port_numbers(self):
+        prompt = 'CAL:W1LH-6} '
+        w1lh = {'?': prompt + 'Connect Info Nodes Routes Users MHeard Bye ADC\r\n',
+                'NODES': prompt + 'Nodes:\r\nKNXABN:AB1KI-15\r\n',
+                'ROUTES': prompt + 'Routes:\r\n> 0 KNXABN:AB1KI-15 10 4\r\n',
+                'MHEARD': prompt + 'Callsign    Pkts   Port  Time      Dev.   dBm   Type\r\n'
+                                   'AB1KI-15    4553   0     0:5:3     2.9    -40   Node\r\n',
+                'INFO': prompt + 'Cooper Hill\r\n'}
+        nodes = {'WS1EC-15': bpq_node('WS1EC-15', '> 1 W1LH-6 192 1!\r\n', 'W1LH-6  ' + self.FRESH + '\r\n'),
+                 'W1LH-6': w1lh, 'AB1KI-15': bpq_node('AB1KI-15')}
+        crawler, network = self.run_network(nodes, {
+            ('WS1EC-15', 'C 1 W1LH-6'): 'W1LH-6', ('W1LH-6', 'C AB1KI-15'): 'AB1KI-15'})
+        self.assertNotIn(('W1LH-6', 'PORTS'), network.log)
+        self.assertIn('AB1KI', crawler.freshly_crawled)
+        self.assertEqual(network.logins, 1)             # AB1KI was next, past W1LH
+
+    def test_mobile_maps_what_it_hears_and_leaves_itself_out(self):
+        heard = 'KS1R-2  {0}\r\nKS1R-15  {0}\r\nN1QFY-15  {0}\r\n'.format(self.FRESH)
+        nodes = {'WS1EC-15': bpq_node('WS1EC-15', heard=heard),          # nothing in ROUTES yet
+                 'KS1R-15': bpq_node('KS1R-15', '> 1 WS1EC-15 200 4\r\n> 1 N1QFY-15 200 4\r\n',
+                                     'WS1EC-15  {0}\r\nN1QFY-15  {0}\r\n'.format(self.FRESH),
+                                     'CCEMA:WS1EC-15\r\n'),
+                 'N1QFY-15': bpq_node('N1QFY-15')}
+        links = {('WS1EC-15', 'C 1 KS1R-15'): 'KS1R-15', ('WS1EC-15', 'C 1 N1QFY-15'): 'N1QFY-15'}
+        crawler, network = self.run_network(nodes, links, mobile=True, hops=1)
+        self.assertEqual(crawler.freshly_crawled, {'KS1R', 'N1QFY'})
+        self.assertNotIn('WS1EC', json.dumps(self.saved))
+        self.assertTrue([c for c in self.saved['connections'] if c['to'] == 'N1QFY'])
+
+    def test_mobile_keeps_a_fixed_node_with_the_same_call(self):
+        saved = {'WS1EC-7': {'type': 'BPQ', 'info': 'A fixed node on a hill in Maine', 'commands': ['BBS']}}
+        nodes = {'WS1EC-15': bpq_node('WS1EC-15', heard='KS1R-15  {}\r\n'.format(self.FRESH)),
+                 'KS1R-15': bpq_node('KS1R-15', '> 1 WS1EC-7 200 4\r\n', 'WS1EC-7  {}\r\n'.format(self.FRESH))}
+        self.run_network(nodes, {('WS1EC-15', 'C 1 KS1R-15'): 'KS1R-15'}, saved, mobile=True, hops=1)
+        self.assertEqual(self.saved['nodes']['WS1EC-7']['info'], 'A fixed node on a hill in Maine')
+        ks1r = [n for k, n in self.saved['nodes'].items() if k.startswith('KS1R')][0]
+        self.assertEqual(ks1r['neighbors'], ['WS1EC'])
+
+
 if __name__ == '__main__':
     unittest.main()

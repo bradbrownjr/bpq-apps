@@ -11,7 +11,7 @@ Features:
 - Extracts location data from INFO command
 - Traverses network breadth-first to avoid loops
 - Uses ROUTES command to find optimal paths
-- Handles BPQ, FBB, and JNOS nodes
+- Handles BPQ, TheNet/Kantronics and JNOS nodes, each with its own commands
 - Exports to JSON and CSV formats
 - Reads BPQ telnet port from bpq32.cfg automatically
 - Skips IP-based ports (focuses on RF connectivity)
@@ -44,13 +44,16 @@ Network Resources:
 - Station Map: https://n1xp.com/HAM/content/pkt/MEPktStMap.pdf
 - BPQ Commands: https://cheatography.com/gcremerius/cheat-sheets/bpq-user-and-sysop-commands/
 - BPQ Node Commands: https://www.cantab.net/users/john.wiseman/Documents/NodeCommands.html
+- Kantronics K-Net: https://kantronics.com/wp-content/uploads/2018/10/KPC-3Plus-Manual-RevH.pdf
+- TheNet X-1J: http://datenfunk.org/X1J4/userguid.htm
+- JNOS: https://www.scc-ares-races.org/services/data/bbs/jnos/-5A45F600-/JNOS2-MAN-App-A.pdf
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.12.1
+Version: 1.13.0
 """
 
-__version__ = '1.12.1'
+__version__ = '1.13.0'
 
 import sys
 import socket
@@ -1069,6 +1072,38 @@ BPQ_HELP_RE = re.compile(r'\bCONNECT BYE INFO NODES\b')
 NOT_INFO_RE = re.compile(r'(?:Connected to|Failure with|Busy from|Invalid command)\b', re.IGNORECASE)
 
 
+# A node's answer to a connect command, after its own prompt. Texts are from
+# BPQ's Cmd.c and L4Code.c. A welcome message has no prompt in front of it, so
+# one that says "connected to" is not taken for an answer.
+CONNECT_REPLY_RE = re.compile(
+    r'\}[ \t]*(Connected to|Failure with|Busy from|Invalid|Error|Sorry|Downlink connect)\b'
+    r'[ \t]*([^\r\n]*)[\r\n]', re.IGNORECASE)
+# The same from nodes that do not put a prompt in front.
+PLAIN_CONNECT_RE = re.compile(
+    r'^[ \t]*(?:\*\*\*[ \t]*)?connected\b(?:[ \t]+to)?[ \t]*([^\r\n]*)[\r\n]', re.IGNORECASE | re.MULTILINE)
+PLAIN_REFUSAL_RE = re.compile(
+    r'\b(?:BUSY|FAILURE|FAILED|NO ROUTE|NO ANSWER|NOT HEARD|TIMEOUT)\b[^\r\n]*[\r\n]', re.IGNORECASE)
+
+# JNOS: its greeting, its mail identifier, and its two prompts (mailbox.c and
+# version.c, by way of kissterm's nodes/data/jnos.toml).
+JNOS_PROMPT_RE = re.compile(
+    r'^(?:Area: \S+ Current msg# \d+\.\s*)?(?:(?:[^,\s]+,)*\?,(?:[A-Z]{1,4},)*X(?:,Z)? >|(?:\S+:\S+ )?(?:Area: \S+ )?\(#\d+\) >)\s*$', re.MULTILINE)
+JNOS_BANNER_RE = re.compile(r'\(JNOS |\[JNOS-')
+
+# What JNOS calls the commands the crawler uses (JNOS User Manual, Appendix A).
+JNOS_COMMANDS = {'PORTS': 'P', 'NODES': 'N', 'ROUTES': 'NR', 'MHEARD': 'J', 'INFO': 'I'}
+
+# "K1WJY-10  04:02:56:51  via W1KRP-7*": heard through a digipeater.
+HEARD_RE = re.compile(r'^(\w+(?:-\d+)?)\*?\s+(\d+):(\d+):(\d+):(\d+)(?:\s+via\s+(\S+))?', re.MULTILINE)
+
+
+def _used_digis(via):
+    """The digipeaters a frame had passed, "W1KRP-7,N1DP-7*,X" -> both."""
+    if not via or '*' not in via:
+        return []
+    return via[:via.rindex('*')].replace('*', '').split(',')
+
+
 class ReplyStream(object):
     """Everything a node has sent this session, matched to what was asked.
 
@@ -1094,8 +1129,10 @@ class ReplyStream(object):
             name = None
             if BPQ_HELP_RE.search(body):
                 name = '?'
-            elif header in ('Ports', 'Nodes', 'Routes'):
-                name = header.upper()
+            elif header.rstrip(':') in ('Ports', 'Nodes', 'Routes'):
+                name = header.rstrip(':').upper()        # K-Net adds the colon
+            elif re.match(r'Callsign\s+Pkts\s+Port', header):
+                name = 'MHEARD'
             elif header.startswith('Heard List for Port '):
                 name = 'MHEARD ' + header.split()[-1]
             replies.append((prompt.start(), name, self.text[prompt.start():end].lstrip()))
@@ -1115,8 +1152,14 @@ class ReplyStream(object):
         replies = self._replies()
         # Only BPQ sends these. A Kantronics node has a similar prompt.
         self.is_bpq = self.is_bpq or any(
-            name and (name in ('?', 'PORTS') or name.startswith('MHEARD')) for _, name, _ in replies)
+            name and (name in ('?', 'PORTS') or name.startswith('MHEARD ')) for _, name, _ in replies)
         if not self.is_bpq:
+            recent = [(name, text) for position, name, text in replies if position >= sent_at]
+            for name, text in recent:
+                if name == command:
+                    return text
+            if recent and all(name for name, _ in recent):
+                return None             # only replies to other commands so far
             return self.text[sent_at:] or None
         for position, name, text in reversed(replies):
             if name == command:
@@ -1265,6 +1308,16 @@ class NodeCrawler:
         self.failed_links = set()
         self.last_failed_link = None  # The link being tried by _connect_to_node
         self.reroutes = {}           # base call -> other routes tried this run
+        # A connection worth keeping: (telnet, [hops it goes through]). Set
+        # when a hop refused or a crawl finished, so the next node past the
+        # same hops does not cost logging in and connecting all over again.
+        self.open_session = None
+        self.skip_reason = None      # why the last link was not dialed
+        self.good_links = set()      # links that connected this session
+        self.heard_lists = {}        # (base call, port) -> [(call, seconds, digis)]
+        self.greeting = ''           # what a node said before being asked
+        # Running from a vehicle: map what is heard here, leave this station out
+        self.mobile = False
         self.not_reached = {}        # base call -> why it was never called this run
         self.loaded_nodes = {}  # Node data loaded from nodemap.json: {callsign: {neighbors, ...}}
 
@@ -1539,9 +1592,26 @@ class NodeCrawler:
 
         Returns the intermediate base calls, or None if no route is left.
         """
-        known = dict(self.loaded_nodes)
-        known.update(self.nodes)
-        return self._find_path_to_node(target_base, known)
+        known = self._known_nodes()
+        path = self._find_path_to_node(target_base, known)
+        if not (self.open_session and self.open_session[1]):
+            return path
+        # Still connected partway there. Take a route on from here if that is
+        # no more connects than starting over.
+        hops = [_base_call(hop) for hop in self.open_session[1]]
+        if target_base in hops:
+            return path
+        onward = self._find_path_to_node(target_base, known, source=hops[-1],
+                                         avoid=hops[:-1] + [_base_call(self.callsign)])
+        if onward is None:
+            return path
+        if path is not None:
+            shared = 0
+            while shared < min(len(path), len(hops)) and path[shared] == hops[shared]:
+                shared += 1
+            if len(path) - (shared if shared == len(hops) else 0) < len(onward):
+                return path
+        return hops + onward
 
     def _verify_netrom_route(self, tn, target):
         """
@@ -1597,704 +1667,376 @@ class NodeCrawler:
         return self._send_command(tn, command, timeout=timeout, stream=stream,
                                   patience=max(timeout, hops * 100)) or ''
 
-    def _connect_to_node(self, path=[]):
-        """
-        Connect to a node via telnet.
+    def _login(self):
+        """Log in to this station's own node. Returns the connection or None."""
+        print("  Connecting to localhost:{}...".format(self.port))
+        tn = telnetlib.Telnet(self.host, self.port, self.timeout)
         
-        Args:
-            path: List of callsigns to connect through (empty for local node)
+        # Set socket-level timeout for ALL subsequent read operations
+        # Without this, read_some() blocks indefinitely
+        # Use 5s socket timeout - the outer loop handles per-hop timing
+        tn.sock.settimeout(5)
+        
+        time.sleep(1)
+        
+        # Always handle authentication when connecting to localhost
+        # Read initial response (may be login prompt or direct prompt)
+        initial = tn.read_very_eager().decode('ascii', errors='ignore')
+        
+        # Check if login is required
+        if 'user:' in initial.lower() or 'callsign:' in initial.lower():
+            print("  Authentication required...")
             
-        Returns:
-            telnetlib.Telnet object or None
+            # Prompt for username if not provided
+            if not self.username:
+                self.username = raw_input("    Username: ") if sys.version_info[0] < 3 else input("    Username: ")
+            
+            # Send username
+            tn.write("{}\r".format(self.username).encode('ascii'))
+            self._log('SEND', "{}\r".format(self.username).encode('ascii'))
+            
+            # Wait for password prompt (with timeout) - don't use read_very_eager
+            # Server may take time to respond, especially if validating username
+            try:
+                response = tn.read_until(b':', timeout=10).decode('ascii', errors='ignore')
+                self._log('RECV', response.encode('ascii'))
+            except socket.timeout:
+                response = tn.read_very_eager().decode('ascii', errors='ignore')
+                self._log('RECV', response.encode('ascii'))
+            
+            # Check for authentication errors
+            response_lower = response.lower()
+            if 'invalid' in response_lower or 'unknown' in response_lower or 'bad' in response_lower:
+                print("  Authentication failed: invalid username")
+                tn.close()
+                return None
+            
+            if 'password:' in response_lower or 'password' in response_lower:
+                # Prompt for password if not provided
+                if self.password is None:
+                    import getpass
+                    self.password = getpass.getpass("    Password: ")
+                
+                # Send password
+                tn.write("{}\r".format(self.password).encode('ascii'))
+                self._log('SEND', "(password)\r".encode('ascii'))
+                time.sleep(0.5)
+                
+                # Check for auth success/failure
+                try:
+                    auth_response = tn.read_until(b'>', timeout=5).decode('ascii', errors='ignore')
+                    self._log('RECV', auth_response.encode('ascii'))
+                    auth_lower = auth_response.lower()
+                    if 'invalid' in auth_lower or 'incorrect' in auth_lower or 'failed' in auth_lower:
+                        print("  Authentication failed: incorrect password")
+                        tn.close()
+                        return None
+                except socket.timeout:
+                    pass  # May not get response before prompt, that's OK
+            else:
+                # No password prompt - server may have rejected username silently
+                # or doesn't require password. Check for prompt.
+                if '>' not in response and '}' not in response:
+                    print("  Warning: No password prompt received after username")
+                    print("  Server response: {}".format(response[:100] if response else '(empty)'))
+        
+        # Wait for command prompt
+        print("  Waiting for node prompt...")
+        tn.read_until(b'>', timeout=5)
+        print("  Connected to local node")
+        return tn
+
+    # Heard longer ago than this, a station is not worth a connect attempt
+    # that can take two minutes to fail.
+    SILENT_AFTER_SECONDS = 3 * 86400
+
+    @staticmethod
+    def _same_station(a, b):
+        """Whether two calls name the same node. 'KS1R' matches 'KS1R-15'."""
+        return a == b or (_base_call(a) == _base_call(b) and ('-' not in a or '-' not in b))
+
+    def _close_session(self):
+        """Disconnect the connection that was kept, if there is one."""
+        if self.open_session:
+            tn = self.open_session[0]
+            self.open_session = None
+            try:
+                tn.write(b'BYE\r')
+                time.sleep(0.5)
+            except (EOFError, OSError):
+                pass
+            tn.close()
+
+    def _connect_to_node(self, path=()):
+        """Connect to a node through the hops in path (none: this node).
+
+        Returns a telnet connection, or None with last_failed_link set, and
+        skip_reason too when the link was never dialed.
         """
         _require_telnet()
+        path = list(path)
         try:
-            # Show progress for local connections
-            if not path:
-                print("  Connecting to localhost:{}...".format(self.port))
-            
-            tn = telnetlib.Telnet(self.host, self.port, self.timeout)
-            
-            # Set socket-level timeout for ALL subsequent read operations
-            # Without this, read_some() blocks indefinitely
-            # Use 5s socket timeout - the outer loop handles per-hop timing
-            tn.sock.settimeout(5)
-            
-            time.sleep(1)
-            
-            # Always handle authentication when connecting to localhost
-            # Read initial response (may be login prompt or direct prompt)
-            initial = tn.read_very_eager().decode('ascii', errors='ignore')
-            
-            # Check if login is required
-            if 'user:' in initial.lower() or 'callsign:' in initial.lower():
-                print("  Authentication required...")
-                
-                # Prompt for username if not provided
-                if not self.username:
-                    self.username = raw_input("    Username: ") if sys.version_info[0] < 3 else input("    Username: ")
-                
-                # Send username
-                tn.write("{}\r".format(self.username).encode('ascii'))
-                self._log('SEND', "{}\r".format(self.username).encode('ascii'))
-                
-                # Wait for password prompt (with timeout) - don't use read_very_eager
-                # Server may take time to respond, especially if validating username
-                try:
-                    response = tn.read_until(b':', timeout=10).decode('ascii', errors='ignore')
-                    self._log('RECV', response.encode('ascii'))
-                except socket.timeout:
-                    response = tn.read_very_eager().decode('ascii', errors='ignore')
-                    self._log('RECV', response.encode('ascii'))
-                
-                # Check for authentication errors
-                response_lower = response.lower()
-                if 'invalid' in response_lower or 'unknown' in response_lower or 'bad' in response_lower:
-                    print("  Authentication failed: invalid username")
-                    tn.close()
-                    return None
-                
-                if 'password:' in response_lower or 'password' in response_lower:
-                    # Prompt for password if not provided
-                    if self.password is None:
-                        import getpass
-                        self.password = getpass.getpass("    Password: ")
-                    
-                    # Send password
-                    tn.write("{}\r".format(self.password).encode('ascii'))
-                    self._log('SEND', "(password)\r".encode('ascii'))
-                    time.sleep(0.5)
-                    
-                    # Check for auth success/failure
-                    try:
-                        auth_response = tn.read_until(b'>', timeout=5).decode('ascii', errors='ignore')
-                        self._log('RECV', auth_response.encode('ascii'))
-                        auth_lower = auth_response.lower()
-                        if 'invalid' in auth_lower or 'incorrect' in auth_lower or 'failed' in auth_lower:
-                            print("  Authentication failed: incorrect password")
-                            tn.close()
-                            return None
-                    except socket.timeout:
-                        pass  # May not get response before prompt, that's OK
+            tn, done = None, 0
+            if self.open_session:
+                kept, hops = self.open_session
+                if len(hops) <= len(path) and all(map(self._same_station, hops, path)):
+                    tn, done = kept, len(hops)
+                    self.open_session = None
+                    print("  Still connected to {}".format(hops[-1] if hops else 'the local node'))
                 else:
-                    # No password prompt - server may have rejected username silently
-                    # or doesn't require password. Check for prompt.
-                    if '>' not in response and '}' not in response:
-                        print("  Warning: No password prompt received after username")
-                        print("  Server response: {}".format(response[:100] if response else '(empty)'))
-            
-            # Wait for command prompt
-            print("  Waiting for node prompt...")
-            tn.read_until(b'>', timeout=5)
-            print("  Connected to local node")
-            
-            # If no path, just return (connecting to local node)
+                    self._close_session()
+            if tn is not None:
+                state = self._walk(tn, path, done)
+                if state != 'lost':
+                    return tn if state == 'connected' else None
+                print("  That connection had closed - starting again")
+            tn = self._login()
+            if tn is None:
+                return None
+            return tn if self._walk(tn, path, 0) == 'connected' else None
+        except Exception as e:
             if not path:
-                return tn
-            
-            # Verify NetRom route to first hop before attempting connection
-            # Only check NRR if we don't have direct port info
-            # NRR only works for nodes in NetRom routing table, not direct neighbors
-            if len(path) > 0 and self.verbose:
-                first_hop = path[0]
-                lookup_call = first_hop.split('-')[0] if '-' in first_hop else first_hop
-                
-                # Skip NRR check if we have port info (direct neighbor)
-                port_num = self.route_ports.get(lookup_call)
-                if not port_num and lookup_call in self.call_to_alias:
-                    # Only verify NetRom routes when we need NetRom routing
-                    target_for_nrr = self.call_to_alias.get(lookup_call)
-                    
-                    print("  Verifying NetRom route to {} (using NRR {})...".format(first_hop, target_for_nrr))
-                    route_exists, verified_hops, route_path = self._verify_netrom_route(tn, target_for_nrr)
-                    
-                    if route_exists and route_path:
-                        print("  Route found: {} ({} hop{})".format(' -> '.join(route_path), verified_hops, 's' if verified_hops != 1 else ''))
-                        if verified_hops > len(path):
-                            print("  Note: Actual route has {} hops (expected {})".format(verified_hops, len(path)))
-                    elif not route_exists:
-                        print("  Warning: NRR reports no route to {}".format(target_for_nrr))
-                elif port_num:
-                    print("  Using direct port connection to {} on port {}".format(first_hop, port_num))
-            
-            # Connect through nodes in path (for multi-hop or direct connections from local node)
-            for i, callsign in enumerate(path):
-                # Track which hop we are attempting - if this iteration returns None,
-                # last_failed_link will correctly point to the actual failing hop
-                # (not path[-1] which may be a different node entirely)
-                self.last_failed_link = (_base_call(path[i-1] if i > 0 else self.callsign), _base_call(callsign))
-                # Strategy: Prefer direct connection (C PORT CALL-SSID) when we have port info
-                # This bypasses NetRom routing and is faster for direct neighbors
-                # Fallback to NetRom alias (C ALIAS) if no port info available
-                
-                # Extract base callsign for lookups (route_ports and netrom_ssid_map are keyed by base call)
-                lookup_call = callsign.split('-')[0] if '-' in callsign else callsign
-                
-                # Determine port from current node's perspective.
-                # At hop i we're physically connected to path[i-1] (or local node if i==0).
-                # C PORT uses the CURRENT node's port numbering, not localhost's.
-                current_node = path[i-1] if i > 0 else self.callsign
-                current_node_base = current_node.split('-')[0] if '-' in current_node else current_node
-                port_num = self.node_route_ports.get(current_node_base, {}).get(lookup_call)
-                if not port_num:
-                    port_num = self.route_ports.get(lookup_call)  # Fallback to local node's map
-                # CLI-forced SSIDs always take precedence over discovered SSIDs
-                full_callsign = (self.cli_forced_ssids.get(lookup_call)
-                                 or self._shared_call_ssid(current_node_base, lookup_call)
-                                 or self.netrom_ssid_map.get(lookup_call, callsign))
-                
-                # Prefer direct port connection (C PORT CALL-SSID) at every hop when port and SSID
-                # are known. This works at any connected BPQ node, not just from localhost.
-                # Faster than NetRom alias routing and avoids alias table lookup delays.
-                # Fall back to NetRom alias if port or SSID are unknown.
-                
-                # Check for valid alias (not a callsign - that would be a bug)
-                alias = self.call_to_alias.get(lookup_call)
-                if alias and (alias == lookup_call or self._is_valid_callsign(alias)):
-                    # Bug: callsign was stored as its own alias
-                    if self.verbose:
-                        print("    WARNING: Invalid alias '{}' for {} (callsign stored as alias - bug!)".format(alias, lookup_call))
-                    alias = None  # Invalidate and fall through to discovery
-                
-                if port_num and full_callsign:
-                    # Direct port connection: C PORT CALLSIGN-SSID
-                    # Works at any hop - bypasses NetRom routing entirely
-                    cmd = "C {} {}\r".format(port_num, full_callsign).encode('ascii')
-                    connect_target = "{} {} (port {}, direct)".format(port_num, full_callsign, port_num)
-                    if self.verbose:
-                        print("    Issuing command: C {} {} (direct port connection, hop {}/{})".format(port_num, full_callsign, i+1, len(path)))
-                elif alias:
-                    # NetRom alias available: C ALIAS
-                    # Uses NetRom routing - slower but works for non-direct neighbors
-                    cmd = "C {}\r".format(alias).encode('ascii')
-                    connect_target = alias
-                    if self.verbose:
-                        full_call = self.alias_to_call.get(alias, 'unknown')
-                        print("    Issuing command: C {} (NetRom alias for {}, hop {}/{})".format(alias, full_call, i+1, len(path)))
-                else:
-                    # No known alias - try NetRom discovery from current hop
-                    if self.verbose:
-                        print("    No known route to {} - attempting NetRom discovery from current node...".format(callsign))
-                    
-                    # Get NODES command to discover aliases
-                    if i > 0:
-                        print("  No port on record from {} to {} - asking {}".format(
-                            current_node_base, lookup_call, current_node_base))
-                    hop_stream = ReplyStream()
-                    try:
-                        nodes_output = self._ask_hop(tn, 'NODES', i, current_node_base, hop_stream)
-                        all_aliases, discovered_ssids, _ = self._parse_nodes_aliases(nodes_output)
-                        
-                        # Update global mappings - ONLY use aliases that match consensus SSID
-                        # If no consensus exists, DO NOT add to call_to_alias
-                        # Let NetRom routing figure it out with base callsign
-                        for alias, full_call in all_aliases.items():
-                            base_call = full_call.split('-')[0]
-                            
-                            # Check if this alias matches the consensus SSID for this callsign
-                            consensus_ssid = self.netrom_ssid_map.get(base_call)
-                            
-                            if consensus_ssid and full_call == consensus_ssid:
-                                # This alias matches consensus - safe to use
-                                self._set_call_to_alias(base_call, alias, 'NODES_discovery')
-                                self.alias_to_call[alias] = full_call
-                            
-                            # Always add to alias_to_call for reverse lookups
-                            if alias not in self.alias_to_call:
-                                self.alias_to_call[alias] = full_call
-                        
-                        # Update SSID mappings
-                        for base_call, full_call in discovered_ssids.items():
-                            if base_call not in self.netrom_ssid_map:
-                                self.netrom_ssid_map[base_call] = full_call
-                        
-                        # Try again with discovered aliases
-                        if lookup_call in self.call_to_alias:
-                            alias = self.call_to_alias[lookup_call]
-                            cmd = "C {}\r".format(alias).encode('ascii')
-                            connect_target = alias
-                            if self.verbose:
-                                print("    Found NetRom alias: {} -> {}".format(lookup_call, alias))
-                                print("    Issuing command: C {} (discovered NetRom alias, hop {}/{})".format(alias, i+1, len(path)))
-                        elif i == 0:
-                            # Still no alias found - try connecting to known nodes to discover more
-                            # ONLY do this from localhost (i==0) - don't disconnect from intermediate nodes
-                            if self.verbose:
-                                print("    {} not in local NetRom table - trying known nodes...".format(lookup_call))
-                            
-                            # Try connecting to known nodes to expand NetRom discovery
-                            found_via_neighbor = False
-                            for alias, full_call in all_aliases.items():
-                                neighbor_base = full_call.split('-')[0]
-                                if neighbor_base != self.callsign:  # Skip self
-                                    try:
-                                        if self.verbose:
-                                            print("    Trying {} ({}) for expanded NetRom discovery...".format(alias, full_call))
-                                        
-                                        # Connect to neighbor
-                                        neighbor_cmd = "C {}\r".format(alias).encode('ascii')
-                                        tn.write(neighbor_cmd)
-                                        self._log('SEND', neighbor_cmd)
-                                        time.sleep(1)
-
-                                        # Look for CONNECTED response
-                                        response = ""
-                                        start_time = time.time()
-                                        while time.time() - start_time < 10:  # Short timeout
-                                            try:
-                                                chunk = tn.read_some()
-                                                self._log('RECV', chunk)
-                                                response += chunk.decode('ascii', errors='ignore')
-                                                if 'CONNECTED' in response.upper():
-                                                    if self.verbose:
-                                                        print("    Connected to {} - getting NODES...".format(alias))
-                                                    
-                                                    # Wait for prompt and get NODES
-                                                    tn.read_until(b'} ', timeout=5)
-                                                    neighbor_nodes = self._send_command(tn, 'NODES', timeout=10, expect_content=':')
-                                                    neighbor_aliases, neighbor_ssids, _ = self._parse_nodes_aliases(neighbor_nodes)
-                                                    
-                                                    # Check if our target is in this node's table
-                                                    for n_alias, n_full_call in neighbor_aliases.items():
-                                                        n_base = n_full_call.split('-')[0]
-                                                        if n_base == lookup_call:
-                                                            if self.verbose:
-                                                                print("    Found {} via {}: {} -> {}".format(lookup_call, alias, n_alias, n_full_call))
-                                                            # Disconnect from neighbor and use its alias
-                                                            tn.write(b'BYE\r')
-                                                            time.sleep(0.5)
-                                                            tn.read_very_eager()  # Clear response
-                                                            
-                                                            # Now connect using the discovered alias
-                                                            cmd = "C {}\r".format(n_alias).encode('ascii')
-                                                            connect_target = "{} (via {})".format(n_alias, alias)
-                                                            found_via_neighbor = True
-                                                            if self.verbose:
-                                                                print("    Issuing command: C {} (found via {}, hop {}/{})".format(n_alias, alias, i+1, len(path)))
-                                                            break
-                                                    
-                                                    if found_via_neighbor:
-                                                        break
-                                                    else:
-                                                        # Target not found, disconnect
-                                                        tn.write(b'BYE\r')
-                                                        time.sleep(0.5)
-                                                        tn.read_very_eager()
-                                                        break
-                                                
-                                            except socket.timeout:
-                                                pass
-                                            except EOFError:
-                                                break
-                                        
-                                        if found_via_neighbor:
-                                            break
-                                            
-                                    except Exception as e:
-                                        if self.verbose:
-                                            print("    Failed to query {}: {}".format(alias, e))
-                                        continue
-                            
-                            if not found_via_neighbor:
-                                # Still no route after expanded search from localhost
-                                if self.verbose:
-                                    print("    No route found after expanded search from localhost")
-                                # Abort - cannot proceed without alias
-                                if self.verbose:
-                                    print("    Connection impossible without NetRom alias - aborting")
-                                tn.close()
-                                return None
-                        else:
-                            # Intermediate hop (i > 0) and no alias found in current node's NODES
-                            # Cannot do expanded discovery without breaking our connection path
-                            # 
-                            # FALLBACK: Query ROUTES to get port number, then use C PORT CALLSIGN-SSID
-                            # This works when target is in ROUTES but not in NODES table
-                            if self.verbose:
-                                print("    {} not in current node's NODES table".format(lookup_call))
-                                print("    Querying ROUTES for port information...")
-                            
-                            try:
-                                routes_output = self._ask_hop(tn, 'ROUTES', i, current_node_base, hop_stream)
-                                routes, route_ports, route_ssids, _, _ = self._parse_routes(routes_output)
-                                
-                                # Check if target is in ROUTES
-                                if lookup_call in route_ports or lookup_call in routes:
-                                    port_num = route_ports.get(lookup_call)
-                                    target_ssid = route_ssids.get(lookup_call) or full_callsign
-                                    
-                                    if port_num:
-                                        # Found port - use C PORT CALLSIGN-SSID
-                                        cmd = "C {} {}\r".format(port_num, target_ssid).encode('ascii')
-                                        connect_target = "{} {} (via ROUTES port)".format(port_num, target_ssid)
-                                        if self.verbose:
-                                            print("    Found in ROUTES: port {}, SSID {}".format(port_num, target_ssid))
-                                            print("    Issuing command: C {} {} (ROUTES fallback, hop {}/{})".format(port_num, target_ssid, i+1, len(path)))
-                                    else:
-                                        # In routes but no port (shouldn't happen, but handle gracefully)
-                                        if self.verbose:
-                                            print("    {} in ROUTES but no port number - cannot connect".format(lookup_call))
-                                            print("    Connection impossible without port - aborting")
-                                        tn.close()
-                                        return None
-                                else:
-                                    # Not in ROUTES either
-                                    print("  {} has no route to {}".format(current_node_base, lookup_call)
-                                          if routes_output else
-                                          "  {} did not answer".format(current_node_base))
-                                    tn.close()
-                                    return None
-                                    
-                            except Exception as e:
-                                if self.verbose:
-                                    print("    ROUTES query failed: {}".format(e))
-                                    print("    Connection impossible without routing data - aborting")
-                                tn.close()
-                                return None
-                    
-                    except Exception as e:
-                        if self.verbose:
-                            print("    NetRom discovery failed: {}".format(e))
-                        
-                        # Final check: must have NetRom alias to proceed
-                        # Base callsign fallback does NOT work - NetRom requires alias or port
-                        if lookup_call not in self.call_to_alias:
-                            if self.verbose:
-                                print("    No NetRom alias found for {} - UNROUTABLE".format(callsign))
-                                print("    Connection impossible without alias or port - aborting")
-                            tn.close()
-                            return None
-                        
-                        # Use NetRom alias from mappings as fallback
-                        alias = self.call_to_alias[lookup_call]
-                        cmd = "C {}\r".format(alias).encode('ascii')
-                        connect_target = "{} (from mappings after discovery failure)".format(alias)
-                        if self.verbose:
-                            print("    Issuing command: C {} (NetRom alias from mappings, hop {}/{})".format(alias, i+1, len(path)))
-                
-                # Set socket timeout before write to prevent blocking on dead connections
-                # TCP write() can block if remote end's receive buffer is full
-                tn.sock.settimeout(10.0)
-                
-                try:
-                    tn.write(cmd)
-                    # Connect attempts previously went out unlogged, so a
-                    # failed or timed-out connect (e.g. the N1QFY and K1NYY
-                    # timeouts on the 2026-08-21 crawl) left no trace at all
-                    # in telnet.log - only the next login attempt would show
-                    # up, minutes later, with nothing to explain the gap.
-                    self._log('SEND', cmd)
-                except socket.timeout:
-                    print("  Connection to {} timed out (write blocked)".format(callsign))
-                    tn.close()
-                    return None
-                
-                # Wait for connection response (scale timeout with hop count)
-                # At 1200 baud RF: ~20s per hop for connection establishment
-                # Calculate timeout based on total path length (this hop + remaining hops)
-                remaining_hops = len(path) - i
-                conn_timeout = self._calculate_connection_timeout(remaining_hops)
-                connection_start_time = time.time()
-                connected = False
-                response = ""
-                
-                if self.verbose:
-                    print("    Waiting for connection (timeout: {}s for {} hop{})...".format(
-                        conn_timeout, remaining_hops, 's' if remaining_hops != 1 else ''))
-                
-                # Set socket timeout to prevent read_some() from blocking forever
-                # Use short timeout so we can check elapsed time in the loop
-                try:
-                    if tn.sock:
-                        tn.sock.settimeout(2.0)
-                except:
-                    pass
-                
-                hard_failed = False  # Explicit BUSY/FAILED/etc. reply, vs a plain timeout
-                while time.time() - connection_start_time < conn_timeout:
-                    # Check timeout FIRST before any I/O operations
-                    elapsed = time.time() - connection_start_time
-                    if elapsed >= conn_timeout:
-                        break
-
-                    try:
-                        # Use read_very_eager() instead of read_some() - it's non-blocking
-                        chunk = tn.read_very_eager()
-                        if chunk:
-                            self._log('RECV', chunk)
-                            response += chunk.decode('ascii', errors='ignore')
-
-                        # Check for connection success
-                        if 'CONNECTED' in response.upper():
-                            connected = True
-                            print("  Connected to {}".format(callsign))
-                            self._debug_log("Connected to {}".format(callsign))
-                            break
-
-                        # Check for failure patterns.
-                        # BPQ32's actual wording is "Failure with <call>", not
-                        # "Failed" - that word never appeared here before, so
-                        # every real failure was missed and this loop burned
-                        # its full conn_timeout waiting for a CONNECTED that
-                        # was never coming (confirmed 2026-08-21: 14 straight
-                        # "Failure with X" responses, all silently ignored).
-                        #
-                        # A hard failure here used to abort the whole connect
-                        # chain immediately (tn.close(); return None). It now
-                        # breaks out to the same alt-port/alias fallback path
-                        # a plain timeout takes below - a BUSY on the RF port
-                        # doesn't mean the node itself is unreachable, and a
-                        # known AXIP port for the same neighbor is worth one
-                        # more real attempt before giving up on this hop.
-                        if any(x in response.upper() for x in ['BUSY', 'FAILED', 'FAILURE', 'NO ROUTE',
-                                                                 'TIMEOUT', 'DISCONNECTED',
-                                                                 'NOT HEARD', 'NO ANSWER',
-                                                                 'NOT IN TABLES', 'NO ROUTE TO']):
-                            # Extract last meaningful line for error message
-                            error_line = response.strip().split('\n')[-1] if response.strip() else 'Unknown error'
-                            fail_msg = "Connection to {} (via {}) failed: {}".format(
-                                callsign,
-                                connect_target,
-                                error_line
-                            )
-                            colored_print("  " + fail_msg, Colors.RED)
-                            self._debug_log(fail_msg)
-                            hard_failed = True
-                            break
-
-                        # Sleep between checks to avoid busy-waiting
-                        # Sleep between checks to avoid busy-waiting
-                        time.sleep(0.5)
-
-                    except EOFError:
-                        print("  Connection lost to {}".format(callsign))
-                        tn.close()
-                        return None
-                    except Exception as e:
-                        # Any other exception during read
-                        if self.verbose:
-                            print("  Read error: {}".format(e))
-                        # Check if we've exceeded timeout
-                        if time.time() - connection_start_time >= conn_timeout:
-                            break
-                        time.sleep(0.5)
-
-                if not connected:
-                    if hard_failed:
-                        pass  # Failure reason already printed above
-                    elif self.verbose:
-                        elapsed = time.time() - connection_start_time
-                        print("  Connection to {} (via {}) timed out after {:.1f}s (expected timeout: {}s)".format(
-                            callsign, connect_target, elapsed, conn_timeout))
-                    else:
-                        print("  Connection to {} (via {}) timed out (no CONNECTED response)".format(callsign, connect_target))
-
-                    # If the direct port attempt used one of several known
-                    # ports for this neighbor (e.g. RF failed but AXIP is
-                    # also on file), try the next known port directly before
-                    # falling back to slower, less certain NetRom alias
-                    # discovery. Gets its own bounded time slice instead of
-                    # being squeezed out of the original conn_timeout, since
-                    # the point is to genuinely try a second real path.
-                    if port_num and full_callsign and not connected:
-                        alt_ports = [p for p in self.node_route_ports_alt.get(current_node_base, {}).get(lookup_call, [])
-                                     if p != port_num]
-                        if alt_ports:
-                            alt_port = alt_ports[0]
-                            conn_timeout += 15  # bounded extra slice for the second real attempt
-                            if self.verbose:
-                                print("    Direct port {} connection failed - trying known alternate port {}".format(port_num, alt_port))
-                            try:
-                                tn.read_very_eager()
-                            except:
-                                pass
-                            alt_cmd = "C {} {}\r".format(alt_port, full_callsign).encode('ascii')
-                            try:
-                                tn.write(alt_cmd)
-                                self._log('SEND', alt_cmd)
-                            except:
-                                tn.close()
-                                return None
-                            connect_target = "{} {} (alternate port after {} failed)".format(alt_port, full_callsign, port_num)
-                            response = ""
-                            if self.verbose:
-                                remaining = max(5, conn_timeout - (time.time() - connection_start_time))
-                                print("    Waiting for connection on alternate port (timeout: {}s remaining)...".format(int(remaining)))
-                            while time.time() - connection_start_time < conn_timeout:
-                                if time.time() - connection_start_time >= conn_timeout:
-                                    break
-                                try:
-                                    chunk = tn.read_some()
-                                    self._log('RECV', chunk)
-                                    response += chunk.decode('ascii', errors='ignore')
-                                    if 'CONNECTED' in response.upper():
-                                        connected = True
-                                        print("  Connected to {} via alternate port {}".format(callsign, alt_port))
-                                        break
-                                    if any(x in response.upper() for x in ['BUSY', 'FAILED', 'FAILURE', 'NO ROUTE',
-                                                                             'TIMEOUT', 'DISCONNECTED',
-                                                                             'NOT HEARD', 'NO ANSWER']):
-                                        break
-                                    time.sleep(0.5)
-                                except socket.timeout:
-                                    if time.time() - connection_start_time >= conn_timeout:
-                                        break
-                                    pass
-                                except EOFError:
-                                    break
-
-                    # If direct port connection failed, try NetRom alias as fallback
-                    # But ONLY if alias is valid (not a callsign - that would be a bug)
-                    fallback_alias = self.call_to_alias.get(lookup_call)
-                    if fallback_alias and (fallback_alias == lookup_call or self._is_valid_callsign(fallback_alias)):
-                        fallback_alias = None  # Invalid alias, don't use
-                    
-                    if not connected and port_num and fallback_alias:
-                        if self.verbose:
-                            print("    Direct port connection failed - trying NetRom alias: {}".format(fallback_alias))
-                        
-                        # Clear any buffered data
-                        try:
-                            tn.read_very_eager()
-                        except:
-                            pass
-                        
-                        # Try NetRom connection
-                        cmd = "C {}\r".format(fallback_alias).encode('ascii')
-                        try:
-                            tn.write(cmd)
-                            self._log('SEND', cmd)
-                        except:
-                            tn.close()
-                            return None
-                        
-                        # Calculate remaining timeout from original start time
-                        elapsed = time.time() - connection_start_time
-                        remaining_timeout = max(5, conn_timeout - elapsed)  # At least 5s for fallback
-                        connected = False
-                        response = ""
-                        
-                        if self.verbose:
-                            print("    Waiting for NetRom connection (timeout: {}s remaining)...".format(int(remaining_timeout)))
-                        
-                        while time.time() - connection_start_time < conn_timeout:
-                            # Check timeout FIRST before any I/O operations
-                            elapsed = time.time() - connection_start_time
-                            if elapsed >= conn_timeout:
-                                break
-                            
-                            try:
-                                chunk = tn.read_some()
-                                self._log('RECV', chunk)
-                                response += chunk.decode('ascii', errors='ignore')
-
-                                if 'CONNECTED' in response.upper():
-                                    connected = True
-                                    print("  Connected to {} via NetRom alias {}".format(callsign, alias))
-                                    break
-                                
-                                if any(x in response.upper() for x in ['BUSY', 'FAILED', 'FAILURE', 'NO ROUTE',
-                                                                         'TIMEOUT', 'DISCONNECTED',
-                                                                         'NOT HEARD', 'NO ANSWER']):
-                                    break
-                                
-                                time.sleep(0.5)
-                            except socket.timeout:
-                                # Check if total timeout exceeded
-                                if time.time() - connection_start_time >= conn_timeout:
-                                    break
-                                pass
-                            except EOFError:
-                                break
-                    
-                    if not connected:
-                        tn.close()
-                        return None
-                
-                # Wait for remote node prompt after connection
-                # BPQ remote nodes use "ALIAS:CALLSIGN-SSID} " prompt format
-                # After connection, BPQ waits for input - no auto-banner
-                # Send CR to request prompt without triggering INFO display
-                try:
-                    # Send CR to get prompt without INFO banner
-                    # BPQ will respond with prompt immediately instead of showing full INFO
-                    tn.write(b'\r')
-                    time.sleep(0.5)  # Brief delay for node to respond
-                    
-                    # Look for BPQ remote prompt: "} " at end of response
-                    # Allow 30s for response at 1200 baud over RF hops
-                    if self.verbose:
-                        print("    Waiting for remote node prompt (30s timeout)...")
-                    prompt_data = tn.read_until(b'} ', timeout=30)
-                    self._log('RECV', prompt_data)
-                    prompt_text = prompt_data.decode('ascii', errors='replace')
-                    
-                    # Extract actual node SSID from prompt: "ALIAS:CALL-SSID} "
-                    # Example: "WINFLD:N1QFY-4} " means node is N1QFY-4
-                    prompt_match = re.search(r'(\w+):(\w+(?:-\d+)?)\}\s*$', prompt_text)
-                    if prompt_match:
-                        prompt_alias = self._normalize_callsign(prompt_match.group(1))
-                        prompt_callsign = self._normalize_callsign(prompt_match.group(2))
-                        base_call = prompt_callsign.split('-')[0]
-                        
-                        # Store the ACTUAL node SSID we're connected to
-                        self.netrom_ssid_map[base_call] = prompt_callsign
-                        self.alias_to_call[prompt_alias] = prompt_callsign
-                        self._set_call_to_alias(base_call, prompt_alias, 'prompt_extraction')
-                        
-                        if self.verbose:
-                            print("    Connected to node: {} ({}) - stored for routing".format(prompt_callsign, prompt_alias))
-                    elif self.verbose:
-                        print("    Received remote prompt: {}...".format(prompt_data[-20:].decode('ascii', errors='replace').strip()))
-                    
-                    # Always consume any remaining buffered data after prompt
-                    # This prevents leftover banner/info text from contaminating first command response
-                    time.sleep(1.5)  # Give trailing data time to arrive over 1200 baud RF
-                    extra_data = tn.read_very_eager()
-                    if extra_data:
-                        self._log('RECV', extra_data)
-                        if self.verbose:
-                            print("    Cleared {} bytes of buffered data".format(len(extra_data)))
-                except socket.timeout:
-                    if self.verbose:
-                        print("    Timeout waiting for prompt - node may be slow or connection unstable")
-                    # Consume whatever is buffered
-                    buffered = tn.read_very_eager()
-                    self._log('RECV', buffered)
-                    if self.verbose:
-                        print("    Consumed {} bytes of buffered data".format(len(buffered)))
-                except Exception as e:
-                    # If no prompt received, just consume whatever is buffered
-                    if self.verbose:
-                        print("    Error reading prompt: {}".format(e))
-                    buffered = tn.read_very_eager()
-                    self._log('RECV', buffered)
-                    if self.verbose:
-                        print("    Consumed {} bytes".format(len(buffered)))
-            
-            return tn
-            
-        except (socket.error, OSError) as e:
-            # Network/socket errors - check if this is local or remote connection failure
-            if not path:
-                # Failed to connect to LOCAL BPQ node - this is fatal
                 colored_print("FATAL: Cannot connect to local BPQ node at {}:{} - {}".format(
                     self.host, self.port, e), Colors.RED)
                 colored_print("Local BPQ node must be running and accessible. Exiting.", Colors.RED)
                 sys.exit(1)
-            else:
-                # Failed to connect to REMOTE node - this is expected for unreachable nodes
-                colored_print("Error connecting: {}".format(e), Colors.RED)
-                return None
-        except Exception as e:
-            # Other exceptions
-            if not path:
-                # Any error connecting to LOCAL node is fatal
-                colored_print("FATAL: Error connecting to local BPQ node - {}".format(e), Colors.RED)
-                sys.exit(1)
             colored_print("Error connecting: {}".format(e), Colors.RED)
             return None
-    
+
+    def _walk(self, tn, path, done):
+        """Connect through path[done:]. Returns the state of the last hop tried."""
+        for i in range(done, len(path)):
+            here = _base_call(path[i - 1] if i else self.callsign)
+            link = (here, _base_call(path[i]))
+            self.last_failed_link = link
+            try:
+                state = self._hop(tn, path, i)
+            except (EOFError, OSError):
+                state = 'lost'
+            if state == 'connected':
+                self.good_links.add(link)
+                continue
+            if state in ('refused', 'skipped'):
+                # That node is still there to try another neighbor from
+                self.open_session = (tn, path[:i])
+            else:
+                tn.close()
+            return state
+        return 'connected'
+
+    def _known_nodes(self):
+        known = dict(self.loaded_nodes)
+        known.update(self.nodes)
+        return known
+
+    def _hop_kind(self, base):
+        """The software of a node on the way, 'Unknown' unless it has shown it."""
+        if base == _base_call(self.callsign):
+            return 'BPQ'
+        for key, node in self._known_nodes().items():
+            if _base_call(key) == base:
+                kind = node.get('type')
+                if kind in ('JNOS', 'Kantronics') or (
+                        kind == 'BPQ' and (node.get('ports') or node.get('commands'))):
+                    return kind
+        return 'Unknown'
+
+    def _hop(self, tn, path, i):
+        """Connect from path[i-1] to path[i].
+
+        Returns 'connected', 'refused' (the node said so and is still there),
+        'skipped' (not dialed), 'timeout' or 'lost'.
+        """
+        target = path[i]
+        base = _base_call(target)
+        here = _base_call(path[i - 1] if i else self.callsign)
+        kind = self._hop_kind(here)
+        # C PORT uses the port numbers of the node it is typed at
+        port = self.node_route_ports.get(here, {}).get(base)
+        if port is None and (i == 0 or here not in self.node_route_ports):
+            port = self.route_ports.get(base)
+        known_ports = self.node_route_ports_alt.get(here, {}).get(base, [])
+        if port is None and known_ports:
+            port = known_ports[0]           # in its ROUTES, though not heard
+        ssid = (self.cli_forced_ssids.get(base) or self._shared_call_ssid(here, base)
+                or self.netrom_ssid_map.get(base, target))
+        alias = self.call_to_alias.get(base)
+        if alias and (alias == base or self._is_valid_callsign(alias)):
+            alias = None
+        via = self._digi_for(here, base)
+        if via:
+            ssid, port, digis = via
+        numbered = kind not in ('JNOS', 'Kantronics')
+
+        if port and kind == 'BPQ' and not via and (here, base) not in self.good_links:
+            reason = self._silent_link(tn, i, here, port, base, ssid)
+            if reason:
+                self.skip_reason = reason
+                colored_print("  Not dialing {}: {}".format(ssid, reason), Colors.YELLOW)
+                return 'skipped'
+
+        commands = []
+        if via:
+            commands.append('C {} {} V {}'.format(port, ssid, ' '.join(digis)))
+        elif not numbered:
+            # Neither takes a port number: K-Net and X-1J use "C call", and
+            # JNOS names its ports. All three find a known node by call.
+            commands.append('C {}'.format(ssid))
+        elif port:
+            commands.append('C {} {}'.format(port, ssid))
+            for other in known_ports:
+                if other and other != port:
+                    commands.append('C {} {}'.format(other, ssid))
+                    break
+        elif port == 0:
+            commands.append('C {}'.format(ssid))        # a node with no port numbers
+        if alias and numbered and not via:
+            commands.append('C {}'.format(alias))
+        if not commands:
+            print("  No port on record from {} to {} - asking {}".format(here, base, here))
+            command = self._ask_way(tn, i, here, base, ssid)
+            if not command:
+                return 'refused'
+            commands.append(command)
+
+        state = 'refused'
+        for command in commands:
+            tn.read_very_eager()
+            print("  {} to {}: {}".format(here, base, command))
+            data = '{}\r'.format(command).encode('ascii')
+            tn.write(data)
+            self._log('SEND', data)
+            state = self._await_connect(tn, base, alias, kind, self._calculate_connection_timeout(len(path) - i))
+            if state != 'refused':
+                break
+        if state == 'connected':
+            self.greeting = ''
+            if i == len(path) - 1 and self._hop_kind(base) != 'BPQ':
+                self.greeting = self._hear_out(tn)
+        return state
+
+    def _ask_way(self, tn, i, here, base, ssid):
+        """Ask the current node how it reaches a call. Returns a command or None."""
+        stream = ReplyStream()
+        aliases, _, _ = self._parse_nodes_aliases(self._ask_hop(tn, 'NODES', i, here, stream))
+        for alias, call in sorted(aliases.items()):
+            if call == ssid or call == self.netrom_ssid_map.get(base):
+                return 'C {}'.format(alias)
+        reply = self._ask_hop(tn, 'ROUTES', i, here, stream)
+        _, ports, ssids, _, _ = self._parse_routes(reply)
+        if ports.get(base):
+            return 'C {} {}'.format(ports[base], ssids.get(base) or ssid)
+        if base in ports:
+            return 'C {}'.format(ssids.get(base) or ssid)
+        print("  {} has no route to {}".format(here, base) if reply else
+              "  {} did not answer".format(here))
+        return None
+
+    def _await_connect(self, tn, base, alias, kind, timeout):
+        """Wait for the answer to a connect command. Returns a _hop state."""
+        text = ''
+        started = time.time()
+        while time.time() - started < timeout:
+            chunk = tn.read_very_eager()
+            if not chunk:
+                time.sleep(0.4)
+                continue
+            self._log('RECV', chunk)
+            text += chunk.decode('ascii', errors='ignore')
+            reply = CONNECT_REPLY_RE.search(text)
+            if reply:
+                if reply.group(1).lower() == 'connected to':
+                    print("  Connected to {} ({:.0f}s)".format(reply.group(2).strip(), time.time() - started))
+                    self._learn_connected(base, reply.group(2))
+                    return 'connected'
+                print("  {}".format(reply.group(0)[1:].strip()))
+                return 'refused'
+            if SESSION_ENDED_RE.search(text):
+                print("  Session ended while connecting to {}".format(base))
+                return 'lost'
+            if kind != 'BPQ':
+                for reply in PLAIN_CONNECT_RE.finditer(text):
+                    said = reply.group(1).upper()
+                    if not said or base in said or (alias and alias in said):
+                        print("  Connected to {} ({:.0f}s)".format(base, time.time() - started))
+                        return 'connected'
+                if PLAIN_REFUSAL_RE.search(text):
+                    print("  {}".format(PLAIN_REFUSAL_RE.search(text).group(0).strip()))
+                    return 'refused'
+        print("  No answer from {} in {:.0f}s".format(base, timeout))
+        return 'timeout'
+
+    def _learn_connected(self, base, said):
+        """Take the alias and SSID from "Connected to CMBWBK:KC1JMH-15"."""
+        match = re.match(r'(\w+):(\w+-\d+)$', said.strip().upper())
+        if match and _base_call(match.group(2)) == base:
+            self.netrom_ssid_map[base] = match.group(2)
+            self.alias_to_call[match.group(1)] = match.group(2)
+            self._set_call_to_alias(base, match.group(1), 'connected')
+
+    def _hear_out(self, tn, quiet=6, limit=30):
+        """Collect a node's greeting. Only for nodes not known to be BPQ, whose
+        replies are not labeled and would be mixed up with it."""
+        text = ''
+        started = last = time.time()
+        while time.time() - started < limit and time.time() - last < (quiet if text else limit / 2):
+            chunk = tn.read_very_eager()
+            if chunk:
+                self._log('RECV', chunk)
+                text += chunk.decode('ascii', errors='ignore')
+                last = time.time()
+            time.sleep(0.4)
+        return text
+
+    def _note_heard(self, base, port, output):
+        """Keep a BPQ node's heard list, for deciding what it can reach."""
+        if 'Heard List' not in output:
+            return None
+        heard = []
+        for match in HEARD_RE.finditer(output):
+            days, hours, minutes, seconds = (int(match.group(n)) for n in (2, 3, 4, 5))
+            heard.append((self._normalize_callsign(match.group(1)),
+                          days * 86400 + hours * 3600 + minutes * 60 + seconds,
+                          _used_digis(match.group(6))))
+        self.heard_lists[(base, port)] = heard
+        return heard
+
+    def _silent_link(self, tn, hops, here, port, base, ssid):
+        """Why a link is not worth dialing, from the near node's heard list.
+
+        One short reply instead of up to two minutes of connect attempts.
+        Returns None when the list does not settle it.
+        """
+        heard = self.heard_lists.get((here, port))
+        if heard is None:
+            heard = self._note_heard(here, port, self._ask_hop(
+                tn, 'MHEARD {}'.format(port), hops, here, ReplyStream()))
+        if not heard or base in self._shared_calls(self._known_nodes()):
+            return None
+        # Any SSID will do: a node, its mailbox and its gateway share a radio
+        ages = [age for call, age, digis in heard if _base_call(call) == base and not digis]
+        if ages:
+            if min(ages) > self.SILENT_AFTER_SECONDS:
+                return '{} last heard it {} days ago'.format(here, min(ages) // 86400)
+            return None
+        # The list holds a limited number of stations and may have just been
+        # cleared. Missing only means something if it goes back a while.
+        oldest = max(age for _, age, _ in heard)
+        if oldest > 86400:
+            return '{} has not heard it in {} days'.format(here, oldest // 86400)
+        return None
+
+    def _digi_for(self, here, base):
+        """(ssid, port, [digis]) if `here` only hears `base` through digipeaters."""
+        for key, node in self._known_nodes().items():
+            entry = (node.get('heard_via') or {}).get(base)
+            if (_base_call(key) == here and entry and entry.get('port')
+                    and base not in (node.get('neighbors') or [])
+                    and base not in (node.get('direct_routes') or {})):
+                # The path back is the one it was heard on, reversed
+                return entry['call'], entry['port'], list(reversed(entry['digis']))
+        return None
+
     def _send_command(self, tn, command, wait_for=b'>', timeout=5, expect_content=None,
                       stream=None, patience=None):
         """Send command and read response with timeout protection.
@@ -2678,7 +2420,7 @@ class NodeCrawler:
             return 'BPQ'
         elif 'FBB' in info_upper or 'F6FBB' in info_upper:
             return 'FBB'
-        elif 'JNOS' in info_upper or 'NOS' in info_upper:
+        elif re.search(r'\bJ?NOS\b', info_upper):
             return 'JNOS'
         elif any(NODE_PROMPT_RE.search(text) for text in (info_output,) + tuple(replies)):
             return 'BPQ'
@@ -2837,6 +2579,11 @@ class NodeCrawler:
                 if target in self.suspect_calls or self.overrides.is_ignored(target):
                     continue
                 edges.setdefault(target, 60)
+
+            # Heard only through a digipeater: a last resort.
+            for neighbor in (node.get('heard_via') or {}):
+                if neighbor != source and neighbor not in self.suspect_calls:
+                    edges.setdefault(neighbor, 20)
         return graph
 
     def _renamed_calls(self, nodes_data):
@@ -2868,7 +2615,7 @@ class NodeCrawler:
             previous = link[1]
         return None
 
-    def _find_path_to_node(self, target_callsign, nodes_data):
+    def _find_path_to_node(self, target_callsign, nodes_data, source=None, avoid=()):
         """Find the best path from the local node to a target.
 
         Dijkstra over NET/ROM link quality rather than a plain hop count: a
@@ -2877,11 +2624,13 @@ class NodeCrawler:
         is added per hop so that, all else equal, shorter still wins.
 
         Returns a list of intermediate base callsigns (excluding both the
-        local node and the target), or None when no path is known.
+        local node and the target), or None when no path is known. source
+        starts from another node instead, leaving out the calls in avoid.
         """
+        from_here = source is None
         if not self.callsign:
             return None
-        source = _base_call(self.callsign)
+        source = source or _base_call(self.callsign)
         target = _base_call(target_callsign)
         if target == source:
             return []
@@ -2889,10 +2638,10 @@ class NodeCrawler:
         graph = self._build_link_graph(nodes_data)
         if source not in graph:
             return None
-        avoid = self._renamed_calls(nodes_data) - {target}
+        avoid = (self._renamed_calls(nodes_data) | set(avoid)) - {target}
 
         # A path that has actually worked before beats anything computed.
-        for attempt in reversed(self.path_history.get(target, [])):
+        for attempt in reversed(self.path_history.get(target, []) if from_here else []):
             if attempt.get('ok') and attempt.get('path') is not None:
                 path = [_base_call(p) for p in attempt['path']]
                 if path[-1:] == [target]:
@@ -4249,16 +3998,22 @@ class NodeCrawler:
         connect_path = path + [callsign] if path else ([callsign] if callsign != self.callsign else [])
         
         self.last_failed_link = None  # Reset before connection attempt
+        self.skip_reason = None
+        self.greeting = ''
+        finished = False
         tn = self._connect_to_node(connect_path)
 
         # Record how this path fared so the next crawl can start with the one
         # that worked instead of rediscovering it hop by hop over RF.
-        self._record_path_result(callsign, connect_path, bool(tn))
+        if not self.skip_reason:
+            self._record_path_result(callsign, connect_path, bool(tn))
         # Connecting is not a successful crawl yet: that is recorded further
         # down, once the node has actually answered something.
         failed_link = self.last_failed_link or (_base_call(self.callsign), _base_call(callsign))
         if not tn:
-            if failed_link[1] == _base_call(callsign):
+            if self.skip_reason:
+                self.not_reached[_base_call(callsign)] = self.skip_reason
+            elif failed_link[1] == _base_call(callsign):
                 self._record_crawl_result(callsign, False, reason='connection failed')
             else:
                 # A hop on the way failed, so this node was never called
@@ -4382,6 +4137,8 @@ class NodeCrawler:
 
             self.session_lost = False
             stream = ReplyStream()
+            stream.text = self.greeting
+            kind = None
             
             # Inter-command delay scales with hop count
             # Over multi-hop RF, need time for responses to fully arrive
@@ -4401,13 +4158,41 @@ class NodeCrawler:
             except SessionLost:
                 raise
             except Exception as e:
+                help_output = ''
                 if self.verbose:
                     print("  Note: ? command not available or failed: {}".format(e))
+
+            # Each kind of node gets only the commands it has.
+            said = self.greeting + help_output
+            if JNOS_BANNER_RE.search(said) or JNOS_PROMPT_RE.search(said.replace('\r', '\n')):
+                kind = 'JNOS'
+            elif MAILBOX_RE.search(said):
+                kind = 'Mailbox'
+            elif stream.is_bpq:
+                kind = 'BPQ'
+            help_words = set(re.findall(r'[A-Z]+', help_output.upper()))
+            raw_replies = {}
+
+            def query(command, **kwargs):
+                """ask(), in this node's own words. '' if it has no such command."""
+                name = command.split()[0]
+                if kind == 'Mailbox':
+                    return ''
+                if kind == 'JNOS':
+                    # How JNOS lays these out has not been seen yet. Keep the
+                    # text instead of guessing at the columns.
+                    reply = JNOS_PROMPT_RE.sub('', ask(JNOS_COMMANDS[name]).replace('\r', '\n')).strip()
+                    raw_replies[name] = reply
+                    return reply if name in ('NODES', 'INFO') else ''
+                if (name == 'PORTS' and kind is None and {'NODES', 'ROUTES'} <= help_words
+                        and 'PORTS' not in help_words):
+                    return ''           # TheNet has no PORTS command
+                return ask(command, **kwargs)
             
             # Get PORTS to identify RF ports
             if check_deadline():
                 return
-            ports_output = ask('PORTS', expect_content='Port')
+            ports_output = query('PORTS', expect_content='Port')
             ports_list = self._parse_ports(ports_output)
             partial_data['ports'] = ports_list  # Save partial
             time.sleep(inter_cmd_delay)
@@ -4416,7 +4201,7 @@ class NodeCrawler:
             # NODES shows routing table (all reachable nodes), not RF neighbors
             if check_deadline():
                 return
-            nodes_output = ask('NODES', expect_content=':')
+            nodes_output = query('NODES', expect_content=':')
             all_aliases, netrom_ssids_from_nodes, _ = self._parse_nodes_aliases(nodes_output)
             # Discard neighbors_from_nodes - NODES is routing table, not neighbor list
             time.sleep(inter_cmd_delay)
@@ -4461,7 +4246,7 @@ class NodeCrawler:
             # ROUTES is AUTHORITATIVE for node SSIDs - direct neighbor entries show actual node SSID
             if check_deadline():
                 return
-            routes_output = ask('ROUTES')
+            routes_output = query('ROUTES')
             routes, route_ports, routes_ssids, direct_neighbors, direct_ports = self._parse_routes(routes_output)
             partial_data['routes'] = routes  # Save partial
             partial_data['direct_routes'] = {
@@ -4495,6 +4280,8 @@ class NodeCrawler:
             mheard_ports = {}  # {callsign: port_num} - single preferred (RF wins) port per neighbor
             mheard_all_ports = {}  # {callsign: [port_num, ...]} - every port heard, RF ordered first
             mheard_ssids = {}  # {base_callsign: 'CALLSIGN-SSID'} - from actual RF
+            heard_via = {}  # {base: {call, port, digis}} - heard only through digipeaters
+            heard_calls = {}  # {base: [every CALL-SSID heard direct]}
             port_audit = []  # HF/IP ports in 'audit' mode: [{port, port_type, description, heard}]
             
             # Kantronics / X1J4 fallback: single-port devices don't have PORTS command
@@ -4504,7 +4291,7 @@ class NodeCrawler:
                     return
                 if self.verbose:
                     print("  No ports detected (possibly Kantronics/X1J4) - sending plain MHEARD")
-                mheard_output = ask('MHEARD', expect_content='Callsign')
+                mheard_output = query('MHEARD', expect_content='Callsign')
                 time.sleep(inter_cmd_delay)
                 
                 # Detect Kantronics columnar format (has "Pkts" and "dBm" in header)
@@ -4618,7 +4405,8 @@ class NodeCrawler:
                 if check_deadline():
                     return
                 port_num = port_info['number']
-                mheard_output = ask('MHEARD {}'.format(port_num), expect_content='Heard')
+                mheard_output = query('MHEARD {}'.format(port_num), expect_content='Heard')
+                self._note_heard(base_callsign, port_num, mheard_output)
                 time.sleep(inter_cmd_delay)
                 lines = mheard_output.split('\n')
 
@@ -4677,6 +4465,16 @@ class NodeCrawler:
                         # Stations without SSID are likely user stations or digipeaters
                         # They can't be crawled as nodes (no BPQ commands)
                         has_ssid = '-' in full_callsign
+
+                        # Heard through a digipeater, so not a neighbor.
+                        digis = _used_digis(HEARD_RE.match(line).group(6))
+                        if digis:
+                            if has_ssid:
+                                heard_via.setdefault(base_call, {
+                                    'call': full_callsign, 'port': port_num, 'digis': digis})
+                            continue
+                        if has_ssid:
+                            heard_calls.setdefault(base_call, []).append(full_callsign)
                         
                         # SSID Selection: Prefer ROUTES over MHEARD
                         # ROUTES shows actual node SSIDs; MHEARD may include apps/operators
@@ -4735,6 +4533,11 @@ class NodeCrawler:
                                 mheard_ports[base_call] = port_num
                             elif port_type == 'rf' and port_type_by_num.get(existing_port) != 'rf':
                                 mheard_ports[base_call] = port_num
+
+            heard_via = {call: entry for call, entry in heard_via.items()
+                         if call not in mheard_neighbors and call != base_callsign}
+            if self.mobile and callsign == self.callsign:
+                self._pick_node_ssids(heard_calls, mheard_ssids, routes_ssids)
 
             # Order each neighbor's port list RF-first so live retries try
             # the real radio path before AXIP/HF, matching mheard_ports above.
@@ -4812,7 +4615,7 @@ class NodeCrawler:
             # Get INFO
             if check_deadline():
                 return
-            info_output = ask('INFO')
+            info_output = query('INFO')
             partial_data['info'] = info_output.strip()  # Save partial
             location = self._parse_info(info_output)
 
@@ -4841,19 +4644,22 @@ class NodeCrawler:
             # Get available commands (? command)
             if check_deadline():
                 return
-            commands_output = ask('?')
+            # BPQ labels its replies, so for it this only re-reads the first one
+            commands_output = ask('?') if stream.is_bpq or not help_output else help_output
             commands, applications = self._parse_commands(commands_output)
             
             # Detect node type (pass commands list for Kantronics detection via 'Adc')
             node_type = self._detect_node_type(
                 info_output, commands, (ports_output, nodes_output, routes_output, commands_output))
+            if kind == 'JNOS':
+                node_type, commands, applications = 'JNOS', [], []
             if node_type == 'Mailbox':
                 applications = []
 
             # Connected, but nothing we asked was answered. That is a failed
             # crawl, not a node with no ports, neighbors or applications.
             if not (ports_list or all_aliases or routes or all_neighbors
-                    or info_output.strip() or commands):
+                    or info_output.strip() or commands or any(raw_replies.values())):
                 colored_print("  {} connected but answered nothing".format(callsign), Colors.YELLOW)
                 self._record_crawl_result(callsign, False, reason='connected but no reply')
                 return
@@ -4954,6 +4760,8 @@ class NodeCrawler:
                 'banner_ssid': banner_ssid,  # Exact CALL-SSID from this session's own prompt
                 'applications': applications,  # From ? command (BBS, CHAT, RMS, etc.)
                 'commands': commands,  # From ? command (all available commands)
+                'heard_via': heard_via,  # Heard only through a digipeater, so not a neighbor
+                'raw_replies': raw_replies,  # Text of replies there is no parser for yet (JNOS)
                 'port_audit': port_audit,  # HF/IP stations heard but not crawled (awareness only)
                 # Written even when False: the export merges field by field, so
                 # leaving it out would keep an old True forever.
@@ -5007,10 +4815,13 @@ class NodeCrawler:
             for neighbor in all_neighbors:
                 # Check if neighbor is in ROUTES (has a route entry)
                 neighbor_base = neighbor.split('-')[0] if '-' in neighbor else neighbor
-                if neighbor_base not in routes:
+                # A mobile station has just arrived, so its ROUTES says little.
+                # Whatever it hears is worth calling.
+                own_mobile = self.mobile and callsign == self.callsign
+                if neighbor_base not in routes and not own_mobile:
                     continue  # Skip neighbors not in ROUTES (not routing nodes)
                 
-                quality = routes.get(neighbor_base, 0)
+                quality = routes.get(neighbor_base, 100 if own_mobile else 0)
                 if quality == 0:
                     continue  # Skip quality 0 routes (sysop blocked)
                 
@@ -5067,7 +4878,7 @@ class NodeCrawler:
                         self.shortest_paths[neighbor] = new_path
                     
                     # Get route quality from current node to this neighbor
-                    route_quality = routes.get(neighbor, 0)
+                    route_quality = quality
                     
                     # Skip quality 0 routes (sysop-blocked/poor paths)
                     if route_quality == 0:
@@ -5130,6 +4941,7 @@ class NodeCrawler:
             self.freshly_crawled.add(_base_call(callsign))
             self.crawled_records.add(callsign)
             self._record_crawl_result(callsign, True)
+            finished = True
 
         except SessionLost as lost:
             colored_print("  Lost {} during {} - not counted as crawled".format(callsign, lost), Colors.YELLOW)
@@ -5138,6 +4950,10 @@ class NodeCrawler:
                                       reason='session lost during {}'.format(lost))
 
         finally:
+            if finished and not self.target_only_mode:
+                # The next node may be reached through this one
+                self.open_session = (tn, connect_path)
+                return
             # Disconnect
             try:
                 tn.write(b'BYE\r')
@@ -5173,6 +4989,13 @@ class NodeCrawler:
         preseeded_unexplored = []
         if self.resume or self.crawl_mode == 'new-only':
             pass  # primed and seeded below, in the resume/new-only branch
+        elif self.mobile:
+            # Everything heard from here gets crawled, known or not. Routes
+            # saved from somewhere else start at the wrong place.
+            existing = self._load_existing_data('nodemap.json')
+            self._prime_from_existing(existing)
+            self.loaded_nodes = (existing or {}).get('nodes') or {}
+            self.path_history = {}
         elif self.crawl_mode == 'update' and not forced_target:
             preseeded_unexplored = self._load_unexplored_nodes('nodemap.json')
             # The node being crawled FROM must always be crawled fresh, not
@@ -5995,6 +5818,7 @@ class NodeCrawler:
 
             self.crawl_node(callsign, path)
             time.sleep(2)  # Be polite, don't hammer network
+        self._close_session()
         
         print("-" * 50)
         colored_print("Crawl complete. Found {} nodes.".format(len(self.nodes)), Colors.GREEN)
@@ -6111,7 +5935,7 @@ class NodeCrawler:
     # port_audit specifically is HF/IP awareness data (see --hf:audit /
     # --ip:audit): keeping a stale sighting around after the station has
     # gone quiet would defeat the point of auditing current conditions.
-    _ALWAYS_FRESH_FIELDS = ('port_audit',)
+    _ALWAYS_FRESH_FIELDS = ('port_audit', 'heard_via')
 
     def _merge_node_record(self, callsign, fresh, existing):
         """Combine a freshly crawled node record with what we already had.
@@ -6270,6 +6094,56 @@ class NodeCrawler:
         }
         return result
 
+    def _pick_node_ssids(self, heard_calls, mheard_ssids, routes_ssids):
+        """Choose which SSID to call where several of one call sign are heard.
+
+        ROUTES first, then the SSID the saved map has, then -15, which most
+        nodes on this network use. Failing those, the one heard last.
+        """
+        for base, calls in heard_calls.items():
+            if base in routes_ssids or base not in mheard_ssids:
+                continue
+            for call in [c for c in calls if c in self.loaded_nodes] + [base + '-15']:
+                if call in calls:
+                    mheard_ssids[base] = call
+                    break
+            self.netrom_ssid_map[base] = mheard_ssids[base]
+
+    def _leave_out_own_station(self):
+        """Take a mobile station out of the results.
+
+        It is only there for the day. Its call sign may also belong to a node
+        that is not (KC1JMH-15), so where another node has the same call only
+        the exact SSID is removed.
+        """
+        own = _base_call(self.callsign)
+        for key in [k for k in self.nodes if k == self.callsign or k == self.own_ssid]:
+            del self.nodes[key]
+            self.crawled_records.discard(key)
+        self.freshly_crawled.discard(own)
+        shared = any(_base_call(key) == own for key in self._known_nodes())
+        dropped = {self.callsign, self.own_ssid}
+        for key, node in self.nodes.items():
+            for field in self._START_RELATIVE_FIELDS:
+                node.pop(field, None)
+            seen_as = (node.get('netrom_ssids') or {}).get(own)
+            if shared and seen_as and seen_as != self.own_ssid:
+                continue
+            dropped.add((key, own))
+            for field in ('neighbors', 'explored_neighbors', 'unexplored_neighbors',
+                          'intermittent_neighbors'):
+                node[field] = [n for n in node.get(field) or [] if _base_call(n) != own]
+            node['heard_on_ports'] = [h for h in node.get('heard_on_ports') or [] if _base_call(h[0]) != own]
+            for field in ('routes', 'direct_routes', 'netrom_ssids', 'heard_via'):
+                node[field] = {k: v for k, v in (node.get(field) or {}).items() if _base_call(k) != own}
+            node['seen_aliases'] = {k: v for k, v in (node.get('seen_aliases') or {}).items()
+                                    if _base_call(v) != own}
+        self.connections = [
+            c for c in self.connections
+            if c['from'] not in dropped and not (_base_call(c['to']) == own and (c['from'], own) in dropped)]
+        self.intermittent_links = {
+            link: when for link, when in self.intermittent_links.items() if link[0] not in (self.callsign, own)}
+
     def export_json(self, filename='nodemap.json', merge=False):
         """Export network map to JSON.
         
@@ -6277,6 +6151,8 @@ class NodeCrawler:
             filename: Output filename
             merge: If True, merge with existing data instead of overwrite
         """
+        if self.mobile:
+            self._leave_out_own_station()
         nodes_data = {}
         connections_data = []
         old_connections = []
@@ -6532,10 +6408,11 @@ class NodeCrawler:
             'intermittent_links': intermittent_serialized,  # Failed/unreliable connections
             'suspect_callsigns': self.suspect_calls,  # Quarantined: corrupt/ghost calls
             'connection_history': self.connection_history,
-            'path_history': self.path_history,
+            'path_history': {} if self.mobile else self.path_history,
             'crawl_info': {
                 'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
-                'start_node': self.callsign,
+                'start_node': None if self.mobile else self.callsign,
+                'mobile': self.mobile,
                 'total_nodes': len(nodes_data),
                 'total_connections': len(connections_data),
                 'mode': 'merge' if merge else 'overwrite',
@@ -7635,6 +7512,11 @@ def main():
         print("              --ip:crawl also connects and fully crawls over IP.")
         print("")
         print("   Node Operations:")
+        print("       --mobile")
+        print("              For a station in a vehicle. Crawls every node heard from here,")
+        print("              and leaves this station out of the map. Goes 1 hop unless you")
+        print("              give MAX_HOPS. Example: 2 --mobile")
+        print("")
         print("       -c, --callsign CALL")
         print("              Force specific SSID for connection (e.g., -c NG1P-4).")
         print("              Repeat it to crawl several in order with one login and no")
@@ -8349,7 +8231,7 @@ def main():
                 colored_print("Error: --timeout requires an integer (seconds)", Colors.RED)
                 sys.exit(1)
             i += 2
-        elif arg in ['--verbose', '-v', '--overwrite', '-o', '--display-nodes', '-d', '--hf', '-H', '--ip', '-I', '--yes', '-y'] or arg.startswith('--hf:') or arg.startswith('--ip:'):
+        elif arg in ['--verbose', '-v', '--overwrite', '-o', '--display-nodes', '-d', '--hf', '-H', '--ip', '-I', '--yes', '-y', '--mobile'] or arg.startswith('--hf:') or arg.startswith('--ip:'):
             # Known flags without arguments
             i += 1
         elif arg.startswith('-') and not arg.isdigit():
@@ -8382,6 +8264,14 @@ def main():
             colored_print("Error: Silent mode (-y/--yes) requires a login: -u and -p, or "
                           "NODEMAP_USER and NODEMAP_PASS", Colors.RED)
             sys.exit(1)
+    mobile = '--mobile' in sys.argv
+    if mobile:
+        if targets or start_node or resume or crawl_mode == 'new-only':
+            colored_print("Error: --mobile maps whatever this station hears. It does not "
+                          "work with -c, a start node, --resume or --mode new-only", Colors.RED)
+            sys.exit(1)
+        if not max_hops_explicit:
+            max_hops = 1            # the nodes heard here, not the ones past them
     if len(targets) > 1:
         sys.exit(crawl_targets(targets, sys.argv[1:], username, password))
     if silent_mode:
@@ -8391,6 +8281,7 @@ def main():
     
     # Create crawler with specified crawl mode and exclusions
     crawler = NodeCrawler(max_hops=max_hops, username=username, password=password, verbose=verbose, notify_url=notify_url, log_file=log_file, debug_log=debug_log, resume=resume, crawl_mode=crawl_mode, exclude=exclude_nodes, hf_mode=hf_mode, ip_mode=ip_mode, op_timeout=op_timeout, resolve_locations=resolve_locations, auto_ignore=auto_ignore)
+    crawler.mobile = mobile
     crawler.silent_mode = silent_mode  # Set silent mode for skipping interactive prompts
     
     # Set resume file if specified
