@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.14.2
+Version: 1.14.3
 """
 
-__version__ = '1.14.2'
+__version__ = '1.14.3'
 
 import sys
 import contextlib
@@ -1064,6 +1064,10 @@ SESSION_ENDED_RE = re.compile(r'^[ \t]*\*\*\*[ \t]*disconnected\b', re.IGNORECAS
 # (Kantronics PBBS) and W1ZE-1 (AEA PK-232M) sessions.
 MAILBOX_RE = re.compile(r'ENTER COMMAND:\s+B,J,K,L|\[AEA PK-', re.IGNORECASE)
 
+# A Winlink gateway, which passes the caller straight on to the Winlink servers.
+# Anything typed there is taken for a password. From a live K1WJY-10 session.
+GATEWAY_RE = re.compile(r'\[WL2K-[^\]\r\n]*\]|^CMS via \S+ >', re.MULTILINE)
+
 # "CCEMA:WS1EC-15}" or "N1LJK-15}", the prompt a BPQ node starts each reply with.
 NODE_PROMPT_RE = re.compile(r'^\s*(?:\w+:)?\w+(?:-\d+)?\}', re.MULTILINE)
 
@@ -1872,7 +1876,7 @@ class NodeCrawler:
         for key, node in self._known_nodes().items():
             if _base_call(key) == base:
                 kind = node.get('type')
-                if kind in ('JNOS', 'Kantronics') or (
+                if kind in ('JNOS', 'Kantronics', 'Gateway') or (
                         kind == 'BPQ' and (node.get('ports') or node.get('commands'))):
                     return kind
         return 'Unknown'
@@ -1955,7 +1959,7 @@ class NodeCrawler:
         if state == 'connected':
             reached = self._hop_kind(base)
             # KC1UIX-3 did not answer a connect sent before its greeting was out
-            if reached == 'JNOS' or (i == len(path) - 1 and reached != 'BPQ'):
+            if reached in ('JNOS', 'Gateway') or (i == len(path) - 1 and reached != 'BPQ'):
                 self.greeting = self._hear_out(tn, self.greeting)
             else:
                 self.greeting = ''
@@ -2091,7 +2095,7 @@ class NodeCrawler:
         """Collect a node's greeting. Only for nodes not known to be BPQ, whose
         replies are not labeled and would be mixed up with it."""
         started = last = time.time()
-        while time.time() - started < limit and time.time() - last < (quiet if text else limit / 2):
+        while time.time() - started < limit and time.time() - last < (quiet if text.strip() else limit / 2):
             chunk = tn.read_very_eager()
             if chunk:
                 self._log('RECV', chunk)
@@ -2520,6 +2524,7 @@ class NodeCrawler:
             
         Returns:
             String: 'BPQ', 'Kantronics', 'FBB', 'JNOS', 'Mailbox', or 'Unknown'
+            (crawl_node also sets 'Gateway')
         """
         info_upper = info_output.upper()
 
@@ -2686,22 +2691,24 @@ class NodeCrawler:
             w = 8.0 * min(1.0, (frames + retries) / 40.0) * fade(measured_at, 60)
             weight += w
             total += w * frames / (frames + retries)
-        latest = None
+        recent = []
         for test in self.link_tests.get(link, []):
             if test.get('port') in (port, None):
-                latest = test
+                age = self._days_since(test.get('at'))
+                if age is not None and age < self.LINK_TEST_DAYS:
+                    recent.append(bool(test.get('ok')))
                 w = 3.0 * fade(test.get('at'), 30)
                 weight += w
                 total += w if test.get('ok') else 0
         score = 256 * total / weight
-        age = self._days_since(latest.get('at')) if latest else None
-        if age is not None and age < self.LINK_TEST_DAYS:
-            # Just tried: a link that failed is a last resort, and one that
-            # worked beats what an old crawl or a heard list promises
-            if not latest.get('ok'):
+        if recent:
+            # Just tried: a link that mostly failed is a last resort, and one
+            # that worked beats what an old crawl or a heard list promises
+            share = float(sum(recent)) / len(recent)
+            if share < 0.5:
                 score /= 2
             elif not frames + retries:
-                score = max(score, self.PROVEN_SCORE)
+                score = max(score, self.PROVEN_SCORE * share)
         return max(1, int(round(score)))
 
     def _link_options(self, key, node, renamed=None):
@@ -3010,7 +3017,11 @@ class NodeCrawler:
         tests = [t for t in self.link_tests.get(self._link_key(here, to), [])
                  if t.get('port') in (option['port'], None)]
         if tests:
-            known.append('{} {}'.format('worked' if tests[-1]['ok'] else 'FAILED', tests[-1]['at'][:10]))
+            worked = sum(1 for t in tests if t['ok'])
+            if worked in (0, len(tests)):
+                known.append('{} {}'.format('worked' if worked else 'FAILED', tests[-1]['at'][:10]))
+            else:
+                known.append('worked {} of {} times, last {}'.format(worked, len(tests), tests[-1]['at'][:10]))
         total = option['frames'] + option['retries']
         if total >= 10:
             known.append('{}% gets through'.format(int(round(100.0 * option['frames'] / total))))
@@ -4791,7 +4802,7 @@ class NodeCrawler:
             if check_deadline():
                 return
             try:
-                help_output = ask('?')
+                help_output = '' if GATEWAY_RE.search(self.greeting) else ask('?')
                 if self.verbose:
                     cmds_summary = ' '.join(help_output.split()[:20])
                     print("  Available commands: {}".format(cmds_summary))
@@ -4809,6 +4820,10 @@ class NodeCrawler:
             if JNOS_BANNER_RE.search(said) or JNOS_PROMPT_RE.search(said.replace('\r', '\n')):
                 kind = 'JNOS'
                 stream.is_jnos = True
+            elif GATEWAY_RE.search(said):
+                kind = 'Gateway'
+                print("  {} is a Winlink gateway, not a node".format(callsign))
+                help_output = ''
             elif MAILBOX_RE.search(said):
                 kind = 'Mailbox'
             elif stream.is_bpq:
@@ -4819,7 +4834,7 @@ class NodeCrawler:
             def query(command, **kwargs):
                 """ask(), in this node's own words. '' if it has no such command."""
                 name = command.split()[0]
-                if kind == 'Mailbox':
+                if kind in ('Mailbox', 'Gateway'):
                     return ''
                 if kind == 'JNOS':
                     words = JNOS_COMMANDS[name]
@@ -5302,7 +5317,7 @@ class NodeCrawler:
             if check_deadline():
                 return
             # BPQ labels its replies, so for it this only re-reads the first one
-            commands_output = ask('?') if stream.is_bpq or not help_output else help_output
+            commands_output = ask('?') if kind != 'Gateway' and (stream.is_bpq or not help_output) else help_output
             commands, applications = self._parse_commands(commands_output)
             
             # Detect node type (pass commands list for Kantronics detection via 'Adc')
@@ -5322,6 +5337,9 @@ class NodeCrawler:
                     applications.insert(0, 'BBS')
             if node_type == 'Mailbox':
                 applications = []
+            if kind == 'Gateway':
+                node_type, applications, commands = 'Gateway', ['RMS'], []
+                info_output = 'Winlink gateway ' + GATEWAY_RE.search(said).group(0)
 
             # Connected, but nothing we asked was answered. That is a failed
             # crawl, not a node with no ports, neighbors or applications.
@@ -5611,7 +5629,7 @@ class NodeCrawler:
             self.freshly_crawled.add(_base_call(callsign))
             self.crawled_records.add(callsign)
             self._record_crawl_result(callsign, True)
-            finished = True
+            finished = kind not in ('Mailbox', 'Gateway')       # no node to go on from
 
         except SessionLost as lost:
             colored_print("  Lost {} during {} - not counted as crawled".format(callsign, lost), Colors.YELLOW)

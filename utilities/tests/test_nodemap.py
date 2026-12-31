@@ -178,6 +178,24 @@ class CrawlTest(NodemapTest):
         self.assertEqual(record['applications'], [])
         self.assertIn('WD1F', self.crawler.freshly_crawled)
 
+    def test_winlink_gateway_is_left_alone(self):
+        # K1WJY-10, live session 2026-12-31. It took PORTS for a password.
+        greeting = '[WL2K-5.0-B2FWIHJM$]\r\n;PQ: 53594215\r\nCMS via K1WJY >\r\n'
+        for early in (True, False):         # greeting out before "?" is sent, or after
+            self.crawler = self.new_crawler()
+            node = FakeNode(lambda command: '' if early else greeting)
+
+            def fake(path):
+                self.crawler.greeting = greeting if early else ''
+                return node
+            self.crawler._connect_to_node = fake
+            self.quiet(self.crawler.crawl_node, 'K1WJY-10', path=['AB1KI'])
+            self.assertEqual(node.sent, ['BYE'] if early else ['?', 'BYE'])
+            record = [n for k, n in self.crawler.nodes.items() if k.startswith('K1WJY')][0]
+            self.assertEqual((record['type'], record['applications'], record['partial']), ('Gateway', ['RMS'], False))
+            self.assertIn('Winlink gateway', record['info'])
+            self.assertIn('K1WJY', self.crawler.freshly_crawled)
+
     def test_history_is_kept_per_base_call(self):
         self.crawler._load_history({'K1WJY-10': {'last_seen': '2026-08-21 01:01:26'}})
         self.crawler._record_crawl_result('K1WJY-10', True)
@@ -1030,6 +1048,19 @@ class LinkTest(NodemapTest):
         nodes['KS1R-15']['last_crawled'] = '2026-08-24 23:39:36'
         old = self.crawler._link_options('KS1R-15', nodes['KS1R-15'])['AB1KI'][0]['score']
         self.assertTrue(60 < old < 200)
+
+    def test_link_that_mostly_works_is_not_a_failed_link(self):
+        # KS1R>AB1KI, 2026-12-31: worked 3 times, then failed once
+        nodes, now = self.path_map(), nodemap._now()
+        tests = [{'at': now, 'port': 1, 'ok': ok} for ok in (True, True, True, False)]
+        self.crawler.link_tests['KS1R>AB1KI'] = tests
+        report = self.quiet_paths(nodes, 'AB1KI')
+        self.assertIn('worked 3 of 4 times, last ', report)
+        self.assertNotIn('FAILED', report)
+        score = lambda: self.crawler._link_options('KS1R-15', nodes['KS1R-15'])['AB1KI'][0]['score']
+        mostly_good = score()
+        tests[:] = [dict(t, ok=not t['ok']) for t in tests]
+        self.assertTrue(score() < mostly_good / 2)
 
     def test_connect_by_another_way_says_nothing_about_the_link(self):
         # The node reaches W1BKW by its own route, though not on port 1

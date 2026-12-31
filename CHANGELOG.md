@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
-- **utilities/nodemap.py 1.14.2**: routes chosen by how links perform, backup
+- **utilities/nodemap.py 1.14.3**: routes chosen by how links perform, backup
   paths, less airtime spent on dead ends, and a mode for vehicles.
   - `--paths [CALL]` prints the path to every node with what to type at each
     hop, which path to use when a node on it is down, and a path that does not
@@ -22,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - Routes are chosen by frames sent and retried (`ROUTES V`, JNOS `NROUTE`) and
     by how earlier connects went. NET/ROM quality is a number the sysop typed
     in, so it is only the starting point, and an old crawl counts for less. A
-    link that failed its latest test is a last resort. A path that worked is reused for 14
+    link that mostly fails its tests is a last resort. A path that worked is reused for 14
     days, not forever.
   - A BPQ node is asked for the exact link (`C 1 !CALL`). Without the `!` it
     takes its own route, so a radio link could seem to work when the connect
@@ -45,6 +45,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     lists and applications are read, and long replies are paged through.
   - Each question to a node is shown as it is asked, so a slow one does not look
     like a hang.
+  - Winlink gateways are recognized, saved as `Gateway`, and sent nothing. They
+    take whatever is typed for a password.
   - TheNet and Kantronics nodes are not sent PORTS if they do not have it, and
     are given `C CALL` with no port number.
   - A mistyped username or password is asked for again. It used to go unnoticed
