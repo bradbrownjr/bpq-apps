@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.14.1
+Version: 1.14.2
 """
 
-__version__ = '1.14.1'
+__version__ = '1.14.2'
 
 import sys
 import contextlib
@@ -1375,7 +1375,8 @@ class NodeCrawler:
         self.loaded_connection_history = {}  # from a previous export's connections
         self.path_history = {}       # target base -> [{path, ok, at}]
         self.link_quality = {}       # "FROM>TO" -> best observed NET/ROM quality
-        # "FROM>TO" -> [{at, port, ok}], only for connects made over that very link
+        # "FROM>TO" -> [{at, port, ok}], only for connects made over that very
+        # link. TO has its SSID if two nodes share the call (_link_key).
         self.link_tests = {}
         self.refusal = ''            # how the last connect command was refused
     
@@ -1975,19 +1976,25 @@ class NodeCrawler:
         words = command.split()
         if len(words) > 2 and ('!' in command or ' V ' in command or kind == 'JNOS'):
             port = words[1]
+            call = words[2].strip('!')
             if state == 'connected':
-                self._note_link(here, base, port, True)
+                self._note_link(here, call, port, True)
             elif self.refusal == 'failure with':
-                self._note_link(here, base, port, False)
+                self._note_link(here, call, port, False)
         return state
 
-    def _note_link(self, here, base, port, ok):
+    def _link_key(self, here, call):
+        base = _base_call(call)
+        shared = base in self._shared_calls(self._known_nodes())
+        return '{}>{}'.format(_base_call(here), call if shared else base)
+
+    def _note_link(self, here, call, port, ok):
         """Keep the result of a connect made over one link."""
         if self.mobile and here == _base_call(self.callsign):
             return                  # wherever the vehicle happened to be
         if not port.isdigit():
             port = self._jnos_port_number(here, port)
-        tests = self.link_tests.setdefault('{}>{}'.format(here, base), [])
+        tests = self.link_tests.setdefault(self._link_key(here, call), [])
         tests.append({'at': _now(), 'port': int(port) if port else None, 'ok': ok})
         del tests[:-self.MAX_LINK_TESTS]
 
@@ -2659,6 +2666,7 @@ class NodeCrawler:
     # What a link is worth, out of 256, before anything is known about how it
     # performs. In ROUTES but down, heard, and heard through a digipeater.
     DOWN_SCORE, HEARD_SCORE, DIGI_SCORE = 80, 60, 20
+    PROVEN_SCORE = 230
 
     def _link_score(self, quality, link, port, stats, measured_at):
         """How good a link is, out of 256, from what is known about it.
@@ -2678,25 +2686,42 @@ class NodeCrawler:
             w = 8.0 * min(1.0, (frames + retries) / 40.0) * fade(measured_at, 60)
             weight += w
             total += w * frames / (frames + retries)
+        latest = None
         for test in self.link_tests.get(link, []):
             if test.get('port') in (port, None):
+                latest = test
                 w = 3.0 * fade(test.get('at'), 30)
                 weight += w
                 total += w if test.get('ok') else 0
-        return max(1, int(round(256 * total / weight)))
+        score = 256 * total / weight
+        age = self._days_since(latest.get('at')) if latest else None
+        if age is not None and age < self.LINK_TEST_DAYS:
+            # Just tried: a link that failed is a last resort, and one that
+            # worked beats what an old crawl or a heard list promises
+            if not latest.get('ok'):
+                score /= 2
+            elif not frames + retries:
+                score = max(score, self.PROVEN_SCORE)
+        return max(1, int(round(score)))
 
-    def _link_options(self, key, node):
+    def _link_options(self, key, node, renamed=None):
         """Every way a node can reach each neighbor: {base call: [option]}.
 
         An option is one port, best first, with 'call' ('sure' if ROUTES gave
         it), 'port', 'type' (rf, hf, ip or None), 'score', and what it is based
-        on: 'up', 'listed', 'heard' or 'digi'.
+        on: 'up', 'listed', 'heard' or 'digi'. renamed is from _renamed_calls,
+        to find the test results of a neighbor listed under its old call.
         """
+        renamed = renamed or {}
         here = _base_call(key)
         types = {p.get('number'): p.get('port_type') or 'rf'
                  for p in node.get('ports') or [] if isinstance(p, dict)}
         ssids = node.get('netrom_ssids') or {}
         found = {}
+
+        # A link that was up months ago may not be now
+        age = self._days_since(node.get('last_crawled'))
+        trust = 1.0 if age is not None and age < self.STALE_AFTER_DAYS else 0.6
 
         def add(target, port, basis, quality, call=None, stats=None, digis=None):
             target = _base_call(target)
@@ -2705,12 +2730,15 @@ class NodeCrawler:
             options = found.setdefault(target, {})
             if port in options or (port is None and options):
                 return              # already known from a better source
+            if basis == 'up':
+                quality *= trust
             options[port] = {
                 'call': call or ssids.get(target), 'sure': bool(call), 'port': port, 'basis': basis,
                 'type': types.get(port, 'rf' if basis in ('heard', 'digi') else None),
                 'frames': (stats or {}).get('frames') or 0, 'retries': (stats or {}).get('retries') or 0,
                 'digis': digis,
-                'score': self._link_score(quality, '{}>{}'.format(here, target), port,
+                'score': self._link_score(quality, self._link_key(
+                              here, renamed.get(target) or call or ssids.get(target) or target), port,
                                           stats or {}, node.get('last_crawled'))}
 
         heard_ports = {_base_call(call): port for call, port in node.get('heard_on_ports') or []}
@@ -2745,6 +2773,11 @@ class NodeCrawler:
         for target, entry in (node.get('heard_via') or {}).items():
             if target not in found:
                 add(target, entry.get('port'), 'digi', self.DIGI_SCORE, entry.get('call'), digis=entry.get('digis'))
+        # Tested since this node was crawled, maybe under the neighbor's new call
+        for link, tests in self.link_tests.items():
+            source, _, call = link.partition('>')
+            if source == here and _base_call(call) not in found and tests and tests[-1].get('ok'):
+                add(call, tests[-1].get('port'), 'heard', self.HEARD_SCORE, call if '-' in call else None)
         return {target: sorted(options.values(), key=lambda o: -o['score']) for target, options in found.items()}
 
     def _build_link_graph(self, nodes_data):
@@ -2899,7 +2932,7 @@ class NodeCrawler:
             if _base_call(key) in renamed:
                 continue
             links = table.setdefault(key, {})
-            for target, options in self._link_options(key, node).items():
+            for target, options in self._link_options(key, node, renamed).items():
                 if target in self.suspect_calls or self.overrides.is_ignored(target):
                     continue
                 call = options[0]['call']
@@ -2950,7 +2983,7 @@ class NodeCrawler:
         if node.get('status') not in ('offline', 'unreachable'):
             return False
         # Newer than the map's verdict: the crawl's results have their own dates
-        ending = '>' + _base_call(key)
+        ending = self._link_key('', key)
         return not any(test.get('ok') and (test.get('at') or '') > (self.previous_crawl_time or '')
                        for link, tests in self.link_tests.items() if link.endswith(ending) for test in tests)
 
@@ -2974,7 +3007,7 @@ class NodeCrawler:
         if option['digis']:
             command += ' V ' + ' '.join(reversed(option['digis']))
         known = []
-        tests = [t for t in self.link_tests.get('{}>{}'.format(_base_call(here), _base_call(to)), [])
+        tests = [t for t in self.link_tests.get(self._link_key(here, to), [])
                  if t.get('port') in (option['port'], None)]
         if tests:
             known.append('{} {}'.format('worked' if tests[-1]['ok'] else 'FAILED', tests[-1]['at'][:10]))
@@ -3075,7 +3108,7 @@ class NodeCrawler:
         return wanted
 
     def _tested_lately(self, here, to, port):
-        for test in self.link_tests.get('{}>{}'.format(_base_call(here), _base_call(to)), []):
+        for test in self.link_tests.get(self._link_key(here, to), []):
             age = self._days_since(test.get('at'))
             if test.get('port') == port and age is not None and age < self.LINK_TEST_DAYS:
                 return True
@@ -3131,7 +3164,7 @@ class NodeCrawler:
                         break
                     if self._tested_lately(here, to, option['port']):
                         continue            # on the way to somewhere, just now
-                    if self._reuses_our_link(near[here], to):
+                    if to == self._reachable_key(nodes_data, _base_call(to)) and self._reuses_our_link(near[here], to):
                         print("  Not testing {} to {}: we came through it".format(here, to))
                         continue
                     left -= 1
@@ -7623,7 +7656,7 @@ def main():
             crawler = NodeCrawler(resolve_locations=False)
             data = crawler._load_existing_data('nodemap.json') or {}
             crawler._prime_from_existing(data)
-        nodes_data = data.get('nodes') or {}
+        nodes_data = crawler.loaded_nodes = data.get('nodes') or {}
         if not crawler.callsign:
             crawler.callsign = (data.get('crawl_info') or {}).get('start_node')
         report = crawler.paths_report(nodes_data, target) if crawler.callsign else None

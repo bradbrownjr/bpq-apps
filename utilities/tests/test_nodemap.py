@@ -1012,6 +1012,25 @@ class LinkTest(NodemapTest):
         self.assertLess(score(200, 'A>D', 1, {}, now), 130)
         self.assertEqual(score(200, 'A>D', 2, {}, now), 200)          # another port
 
+    def test_fresh_result_outranks_what_the_map_says(self):
+        nodes = self.path_map()
+        now = nodemap._now()
+        # The short way failed, and the long way was only heard but worked
+        nodes['N1QFY-15']['link_stats'] = {'KB1TAE': [{'call': 'KB1TAE-15', 'port': 1, 'quality': 200, 'up': True}]}
+        nodes['KB1TAE-15'].update(neighbors=['AB1KI'], heard_on_ports=[['AB1KI', 1]])
+        path = lambda: self.crawler._find_path_to_node('AB1KI', nodes)
+        self.assertEqual(path(), ['KS1R'])
+        self.crawler.link_tests = {'KS1R>AB1KI': [{'at': now, 'port': 1, 'ok': False}],
+                                   'KB1TAE>AB1KI': [{'at': now, 'port': 1, 'ok': True}]}
+        self.assertEqual(path(), ['KB1TAE'])
+        # A link the saved record does not list, only a test
+        nodes['KB1TAE-15'].update(neighbors=[], heard_on_ports=[])
+        self.assertEqual(path(), ['KB1TAE'])
+        self.crawler.link_tests = {}
+        nodes['KS1R-15']['last_crawled'] = '2026-08-24 23:39:36'
+        old = self.crawler._link_options('KS1R-15', nodes['KS1R-15'])['AB1KI'][0]['score']
+        self.assertTrue(60 < old < 200)
+
     def test_connect_by_another_way_says_nothing_about_the_link(self):
         # The node reaches W1BKW by its own route, though not on port 1
         saved = {'WS1EC-15': {'type': 'BPQ', 'commands': ['BBS'], 'direct_routes': {
@@ -1072,12 +1091,33 @@ class LinkTest(NodemapTest):
         self.assertEqual({to: (o[0]['call'], o[0]['port'], o[0]['basis']) for to, o in links.items()}, {
             'KS1R-15': ('KS1R-15', 1, 'up'), 'N1QFY-15': ('N1QFY-15', None, 'listed'), 'AB1KI-15': ('AB1KI-15', 1, 'heard')})
 
+    def test_result_counts_for_a_neighbor_listed_under_its_old_call(self):
+        nodes = self.path_map()
+        nodes['AB1KI-15']['gridsquare'] = 'FN54'
+        nodes['W1OLD-15'] = {'alias': 'KNX', 'gridsquare': 'FN54', 'last_crawled': '2026-08-21 10:00:00'}
+        stats = nodes['KS1R-15']['link_stats']
+        stats['W1OLD'] = [dict(stats.pop('AB1KI')[0], call='W1OLD-15')]
+        self.assertIn('C 1 !KS1R-15 ', self.quiet_paths(nodes, 'AB1KI').split('If ')[0])
+        self.crawler.link_tests['KS1R>AB1KI'] = [{'at': nodemap._now(), 'port': 1, 'ok': False}]
+        self.assertIn('C 1 !N1QFY-15 ', self.quiet_paths(nodes, 'AB1KI').split('If ')[0])
+
     def test_offline_node_is_not_a_way_through(self):
         nodes = self.path_map()
         nodes['KS1R-15']['status'] = 'offline'
         report = self.quiet_paths(nodes, 'AB1KI')
         self.assertNotIn('KS1R', report)
         self.assertIn('KS1R-15  BURG  (offline when last tried)', self.quiet_paths(nodes, 'KS1R'))
+
+    def test_results_of_two_nodes_sharing_a_call_stay_apart(self):
+        # K1LX-15 reached WD1O-15, which says nothing about WD1O-14
+        nodes = self.path_map()
+        nodes['KS1R-7'] = dict(nodes['KB1TAE-15'], alias='HF')
+        self.crawler.loaded_nodes = nodes
+        self.quiet(self.crawler._note_link, 'WS1EC', 'KS1R-7', '1', True)
+        self.assertEqual(list(self.crawler.link_tests), ['WS1EC>KS1R-7'])
+        self.assertNotIn('worked', self.quiet_paths(nodes, 'KS1R-15'))
+        self.assertTrue(self.crawler._tested_lately('WS1EC-15', 'KS1R-7', 1))
+        self.assertFalse(self.crawler._tested_lately('WS1EC-15', 'KS1R-15', 1))
 
     def test_paths_do_not_join_two_nodes_sharing_a_call(self):
         nodes = self.path_map()
