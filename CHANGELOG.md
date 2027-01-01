@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
-- **utilities/nodemap.py 1.15.5**: routes chosen by how links perform, backup
+- **utilities/nodemap.py 1.15.6**: routes chosen by how links perform, backup
   paths, less airtime spent on dead ends, and a mode for vehicles.
   - `--paths [CALL]` prints the path to every node with what to type at each
     hop, which path to use when a node on it is down, and a path that does not
@@ -55,6 +55,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - A heard list that lost text on the way is asked for once more. If it is still
     damaged, the neighbors and links saved before are kept and the crawl counts
     as incomplete.
+  - Crawling a BPQ node again soon does not ask for what it just answered: ports
+    and INFO for 24 hours, the list of known nodes for 6. Routes and heard lists
+    are always asked for. A changed reply to `?`, `--mode reaudit` or
+    `--overwrite` asks for everything.
   - The menu of an X1J4 node is not taken for applications, nor our own call for
     a node heard
   - Winlink gateways are recognized, saved as `Gateway`, and sent nothing. They

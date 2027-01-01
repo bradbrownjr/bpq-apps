@@ -48,6 +48,9 @@ class FakeClock(object):
     def sleep(self, seconds):
         FakeClock.offset += seconds
 
+    def strftime(self, style, at=None):
+        return real_time.strftime(style, at or real_time.localtime(self.time()))
+
 
 class FakeNode(object):
     """Stands in for the telnet session to one node."""
@@ -236,6 +239,60 @@ class CrawlTest(NodemapTest):
         for line in ('KC1JM   00:08:1 ', 'KC1JMH-7   00:02:14:', 'KC1JMH-7   00:02:14:46KS1R-15', '02:14:46'):
             self.assertEqual(nodemap._heard_damage(head + line + '\r\n'), line.strip())
         self.assertIsNone(nodemap._heard_damage(''))
+
+    EVERYTHING = ['?', 'PORTS', 'ROUTES V', 'MHEARD 1', 'INFO', 'NODES', 'BYE']
+
+    def crawl_saved(self, reply=bpq, hours=0, overwrite=False, **options):
+        """Run -c KS1R-15 against nodemap.json, save, and let hours go by. Returns what was sent."""
+        node = FakeNode(reply)
+        crawler = self.quiet(nodemap.NodeCrawler, callsign='WS1EC', port=8010, max_hops=0,
+                             resolve_locations=False, **options)
+        crawler.callsign = 'WS1EC'
+        crawler.ask_everything = crawler.ask_everything or overwrite
+        crawler._connect_to_node = lambda _path: node
+        crawler.given_route = ['WD1O-14']
+        crawler.cli_forced_ssids = {'KS1R': 'KS1R-15'}
+        self.quiet(crawler.crawl_network, forced_target='KS1R')
+        self.quiet(crawler.export_json, merge=True)
+        with open('nodemap.json') as f:
+            self.saved = json.load(f)['nodes']['KS1R-15']
+        FakeClock.offset += hours * 3600
+        return node.sent
+
+    def start_map(self):
+        with open('nodemap.json', 'w') as f:
+            json.dump({'nodes': {'WD1O-14': {'ports': [{'number': 1}]}}, 'connections': []}, f)
+
+    def test_second_crawl_soon_after_asks_only_for_what_changes(self):
+        self.start_map()
+        self.assertEqual(self.crawl_saved(hours=1), self.EVERYTHING)
+        first = self.saved
+        self.assertEqual(self.crawl_saved(hours=6), ['?', 'ROUTES V', 'MHEARD 1', 'BYE'])
+        for field in ('ports', 'info', 'own_aliases', 'seen_aliases', 'gridsquare', 'type', 'applications',
+                      'alias', 'neighbors', 'asked', 'partial'):
+            self.assertEqual(self.saved[field], first[field], field)
+        # 7 hours after the first: the age counts from when it was asked
+        self.assertEqual(self.crawl_saved(hours=18), ['?', 'ROUTES V', 'MHEARD 1', 'NODES', 'BYE'])
+        self.assertEqual(self.crawl_saved(), self.EVERYTHING)
+
+    def test_crawl_after_a_dropped_one_asks_for_the_rest(self):
+        self.start_map()
+        self.assertEqual(self.crawl_saved(
+            lambda c: '*** Disconnected from Stream 1\r\n' if c == 'NODES' else bpq(c)), self.EVERYTHING)
+        self.assertIs(self.saved['partial'], True)
+        self.assertEqual(self.crawl_saved(), ['?', 'ROUTES V', 'MHEARD 1', 'NODES', 'BYE'])
+        self.assertIs(self.saved['partial'], False)
+        self.assertEqual(self.saved['own_aliases'], {'BURG': 'KS1R-15'})
+
+    def test_everything_is_asked_again_when_it_should_be(self):
+        self.start_map()
+        self.crawl_saved()
+        self.assertEqual(self.crawl_saved(crawl_mode='reaudit'), self.EVERYTHING)
+        self.assertEqual(self.crawl_saved(overwrite=True), self.EVERYTHING)
+        changed = lambda c: bpq(c).replace('BBS CHAT', 'BBS RMS CHAT') if c == '?' else bpq(c)
+        self.assertEqual(self.crawl_saved(changed), self.EVERYTHING)
+        other = lambda c: bpq(c).replace('BURG:KS1R-15}', 'BURG:KS1R-14}')
+        self.assertEqual(self.crawl_saved(other), self.EVERYTHING)
 
     def test_silent_node_is_a_failure(self):
         self.assertIsNone(self.crawl('K1WJY-10', FakeNode(lambda command: '')))

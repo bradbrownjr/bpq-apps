@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.15.5
+Version: 1.15.6
 """
 
-__version__ = '1.15.5'
+__version__ = '1.15.6'
 
 import sys
 import contextlib
@@ -1105,6 +1105,9 @@ JNOS_BANNER_RE = re.compile(r'\(JNOS |\[JNOS-')
 # What the crawler says it is doing, since a slow node can take minutes.
 QUESTIONS = {'?': 'its commands', 'PORTS': 'its ports', 'NODES': 'the nodes it knows', 'ROUTES': 'its neighbors',
              'MHEARD': 'stations it has heard', 'INFO': 'its info text'}
+# How many hours an answer is good for, so a second crawl soon after the first
+# does not spend airtime on it. ROUTES and MHEARD are always asked for.
+REUSE_HOURS = {'PORTS': 24, 'INFO': 24, 'NODES': 6}
 # What JNOS calls the commands the crawler uses (JNOS User Manual, Appendix A).
 JNOS_COMMANDS = {'PORTS': 'P', 'NODES': 'N', 'ROUTES': 'NR', 'MHEARD': 'J', 'INFO': 'I'}
 
@@ -1364,6 +1367,8 @@ class NodeCrawler:
         # Running from a vehicle: map what is heard here, leave this station out
         self.mobile = False
         self.not_reached = {}        # base call -> why it was never called this run
+        self.saved_nodes = {}   # nodes in nodemap.json when this run started
+        self.ask_everything = crawl_mode == 'reaudit'   # also what was just answered
         self.loaded_nodes = {}  # Node data loaded from nodemap.json: {callsign: {neighbors, ...}}
 
         # -- Callsign quality control ------------------------------------
@@ -3409,7 +3414,7 @@ class NodeCrawler:
         """
         if not existing or 'nodes' not in existing:
             return
-        nodes_data = existing['nodes']
+        nodes_data = self.saved_nodes = existing['nodes']
         self._rebuild_anchors(nodes_data)
         self._count_mheard(nodes_data)
         for key, record in (existing.get('connection_history') or {}).items():
@@ -4513,6 +4518,26 @@ class NodeCrawler:
             return None
         return (time.time() - stamp) / 86400.0
 
+    def _recent_answers(self, callsign, help_output):
+        """(saved record, {question: when}) for what need not be asked again.
+
+        Only for a BPQ node whose reply to "?" names the same node and is the
+        same as before: a changed one means the sysop changed the setup.
+        """
+        prompt = re.match(r'\s*\w+:(\w+-\d+)\}', help_output)
+        saved = self.saved_nodes.get(prompt.group(1).upper()) if prompt else None
+        if (not saved or self.ask_everything or callsign == self.callsign
+                or saved.get('commands') != self._parse_commands(help_output)[0]):
+            return {}, {}
+        known = {'PORTS': saved.get('ports'), 'INFO': saved.get('info'),
+                 'NODES': saved.get('own_aliases') or saved.get('seen_aliases')}
+        recent = {}
+        for question, at in (saved.get('asked') or {}).items():
+            age = self._days_since(at)
+            if known.get(question) and age is not None and 0 <= age * 24 < REUSE_HOURS[question]:
+                recent[question] = at
+        return saved, recent
+
     def _load_history(self, nodes_data):
         """Preserve temporal fields from a previous export.
 
@@ -4983,11 +5008,23 @@ class NodeCrawler:
                     return ''           # TheNet has no PORTS command
                 return ask(command, **kwargs)
             
+            saved, recent = self._recent_answers(callsign, help_output) if kind == 'BPQ' else ({}, {})
+            asked = partial_data['asked'] = dict(recent)
+            if kind == 'BPQ':
+                partial_data['commands'], partial_data['applications'] = self._parse_commands(help_output)
+            if recent:
+                print("  Not asking again for {}".format(', '.join('{} (from {})'.format(
+                    QUESTIONS[name], recent[name][5:16]) for name in ('PORTS', 'INFO', 'NODES') if name in recent)))
+
             # Get PORTS to identify RF ports
             if check_deadline():
                 return
-            ports_output = query('PORTS', expect_content='Port')
-            ports_list = jnos_ports if kind == 'JNOS' else self._parse_ports(ports_output)
+            if 'PORTS' in recent:
+                ports_output, ports_list = '', saved['ports']
+            else:
+                ports_output = query('PORTS', expect_content='Port')
+                ports_list = jnos_ports if kind == 'JNOS' else self._parse_ports(ports_output)
+                asked['PORTS'] = _now()
             partial_data['ports'] = ports_list  # Save partial
             time.sleep(inter_cmd_delay)
             
@@ -5397,7 +5434,11 @@ class NodeCrawler:
             # Get INFO
             if check_deadline():
                 return
-            info_output = query('INFO')
+            if 'INFO' in recent:
+                info_output = saved['info']
+            else:
+                info_output = query('INFO')
+                asked['INFO'] = _now()
             partial_data['info'] = info_output.strip()  # Save partial
             location = self._parse_info(info_output)
 
@@ -5432,8 +5473,13 @@ class NodeCrawler:
             # it on 2027-01-01, before its heard lists and INFO had been asked for.
             if check_deadline():
                 return
-            nodes_output = query('NODES', expect_content=':')
-            all_aliases, netrom_ssids_from_nodes, _ = self._parse_nodes_aliases(nodes_output)
+            if 'NODES' in recent:
+                nodes_output = ''
+                all_aliases = dict(saved.get('seen_aliases') or {}, **(saved.get('own_aliases') or {}))
+            else:
+                nodes_output = query('NODES', expect_content=':')
+                all_aliases, _, _ = self._parse_nodes_aliases(nodes_output)
+                asked['NODES'] = _now()
             # Discard neighbors_from_nodes - NODES is routing table, not neighbor list
             time.sleep(inter_cmd_delay)
             
@@ -5606,6 +5652,7 @@ class NodeCrawler:
                 'commands': commands,  # From ? command (all available commands)
                 'link_stats': link_stats,  # From ROUTES: every neighbor, with frames sent and retried
                 'heard_via': heard_via,  # Heard only through a digipeater, so not a neighbor
+                'asked': asked,  # When each answer that is good for a while was given
                 'port_audit': port_audit,  # HF/IP stations heard but not crawled (awareness only)
                 # Written even when False: the export merges field by field, so
                 # leaving it out would keep an old True forever.
@@ -7380,6 +7427,7 @@ class NodeCrawler:
             if minutes and stamp is not None:
                 record[field] = time.strftime(
                     '%Y-%m-%d %H:%M:%S', time.localtime(stamp + minutes * 60))
+        record.pop('asked', None)       # another station's: ask for ourselves
         return record
 
     def _matching_key(self, nodes, key, record):
@@ -8385,7 +8433,10 @@ def main():
         print("                update   - Skip nodes already fully known, but still")
         print("                           grow the map from their recorded stubs (fastest")
         print("                           useful default; start node always re-crawled)")
-        print("                reaudit  - Re-crawl every reachable node from scratch")
+        print("                reaudit  - Re-crawl every reachable node from scratch. With")
+        print("                           -c, ask that node for everything again. Otherwise")
+        print("                           ports and INFO under 24 hours old are not asked")
+        print("                           for, nor the list of known nodes under 6 hours")
         print("                new-only - Auto-load nodemap.json, queue unexplored neighbors")
         print("                           only - no live walk from the start node")
         print("")
@@ -9214,6 +9265,7 @@ def main():
     # Create crawler with specified crawl mode and exclusions
     crawler = NodeCrawler(max_hops=max_hops, username=username, password=password, verbose=verbose, notify_url=notify_url, log_file=log_file, debug_log=debug_log, resume=resume, crawl_mode=crawl_mode, exclude=exclude_nodes, hf_mode=hf_mode, ip_mode=ip_mode, op_timeout=op_timeout, resolve_locations=resolve_locations, auto_ignore=auto_ignore)
     crawler.mobile = mobile
+    crawler.ask_everything = crawler.ask_everything or not merge_mode     # nothing saved is kept
     crawler.silent_mode = silent_mode  # Set silent mode for skipping interactive prompts
     
     # Set resume file if specified
