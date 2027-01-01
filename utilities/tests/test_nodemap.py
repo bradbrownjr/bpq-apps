@@ -167,6 +167,32 @@ class CrawlTest(NodemapTest):
         # Nothing more is asked: it would be answered by some other node.
         self.assertEqual(node.sent[-2:], ['INFO', 'BYE'])
 
+    def test_link_dropped_during_nodes_keeps_heard_lists_and_info(self):
+        # N1QFY-15, 2027-01-01
+        def reply(command):
+            return '*** Disconnected from Stream 1\r\n' if command == 'NODES' else bpq(command)
+        node = FakeNode(reply)
+        record = self.crawl('KS1R-15', node)
+        self.assertEqual(node.sent, ['?', 'PORTS', 'ROUTES V', 'MHEARD 1', 'INFO', 'NODES', 'BYE'])
+        self.assertIs(record['partial'], True)
+        self.assertEqual((record['neighbors'], record['heard_on_ports']), (['KC1JMH'], [('KC1JMH', 1)]))
+        self.assertIn('Phippsburg', record['info'])
+        self.assertEqual(record['gridsquare'].upper(), 'FN53CT')
+        self.assertNotCrawled('KS1R', answered=True)
+
+    def test_link_dropped_between_heard_lists_keeps_the_old_neighbors(self):
+        def reply(command):
+            if command == 'PORTS':
+                return 'BURG:KS1R-15} Ports\r\n  1 145.01 MHz @ 1200 Baud\r\n  2 433.300 MHz @ 1200 Baud\r\n'
+            return '*** Disconnected from Stream 1\r\n' if command == 'MHEARD 2' else bpq(command)
+        record = self.crawl('KS1R-15', FakeNode(reply))
+        self.assertNotIn('neighbors', record)
+        data = self.export({'nodes': {'KS1R-15': {'ports': [{'number': 1}], 'neighbors': ['N1QFY'],
+                                                  'own_aliases': {'BURG': 'KS1R-15'}}}},
+                           {'KS1R-15': record})
+        self.assertEqual(data['nodes']['KS1R-15']['neighbors'], ['N1QFY'])
+        self.assertEqual(data['nodes']['KS1R-15']['own_aliases'], {'BURG': 'KS1R-15'})
+
     def test_silent_node_is_a_failure(self):
         self.assertIsNone(self.crawl('K1WJY-10', FakeNode(lambda command: '')))
         self.assertNotCrawled('K1WJY')
@@ -1042,7 +1068,7 @@ class NetworkTest(NodemapTest):
         started = nodemap.time.time()
         crawler, network = self.run_network(nodes, {('WS1EC-15', 'C 1 KC1UIX-3'): 'KC1UIX-3'})
         self.assertEqual([c for at, c in network.log if at == 'KC1UIX-3'][:8],
-                         ['?', 'P', 'N', 'NR', 'J vhf', 'I', '', 'C vhf W1BKW-15'])
+                         ['?', 'P', 'NR', 'J vhf', 'I', '', 'N', 'C vhf W1BKW-15'])
         self.assertLess(nodemap.time.time() - started, 330)     # W1BKW never answers
         record = [n for k, n in self.saved['nodes'].items() if k.startswith('KC1UIX')][0]
         self.assertEqual((record['type'], record['gridsquare'].upper()), ('JNOS', 'FN43SI'))

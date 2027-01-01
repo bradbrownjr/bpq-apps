@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.15.3
+Version: 1.15.4
 """
 
-__version__ = '1.15.3'
+__version__ = '1.15.4'
 
 import sys
 import contextlib
@@ -4964,50 +4964,9 @@ class NodeCrawler:
             partial_data['ports'] = ports_list  # Save partial
             time.sleep(inter_cmd_delay)
             
-            # Get NODES for alias mappings only (not for neighbor discovery)
-            # NODES shows routing table (all reachable nodes), not RF neighbors
-            if check_deadline():
-                return
-            nodes_output = query('NODES', expect_content=':')
-            all_aliases, netrom_ssids_from_nodes, _ = self._parse_nodes_aliases(nodes_output)
-            # Discard neighbors_from_nodes - NODES is routing table, not neighbor list
-            time.sleep(inter_cmd_delay)
-            
             # Base callsign without SSID (for filtering self from neighbors)
             # e.g., when on KC1JMH-15, base_callsign = KC1JMH
             base_callsign = callsign.split('-')[0] if '-' in callsign else callsign
-            
-            # Separate this node's own aliases from other nodes' aliases
-            # Own aliases: entries where the callsign matches current node's base callsign
-            # Example: On WS1EC, own aliases are CCEMA:WS1EC-15, CCEBBS:WS1EC-2, etc.
-            own_aliases = {}
-            other_aliases = {}
-            for alias, full_call in all_aliases.items():
-                alias_base = full_call.split('-')[0]
-                if alias_base == base_callsign:
-                    own_aliases[alias] = full_call
-                else:
-                    other_aliases[alias] = full_call
-            
-            # Update global alias mappings from NODES (routing table)
-            # These are useful for routing to other nodes
-            # ONLY add aliases that match consensus SSID
-            for alias, full_call in other_aliases.items():
-                base_call = full_call.split('-')[0]
-                consensus_ssid = self.netrom_ssid_map.get(base_call)
-                
-                # Only add to call_to_alias if this alias matches consensus
-                if consensus_ssid and full_call == consensus_ssid:
-                    self._set_call_to_alias(base_call, alias, 'crawl_NODES')
-                
-                # Always add to alias_to_call for reverse lookups/documentation
-                if alias not in self.alias_to_call:
-                    self.alias_to_call[alias] = full_call
-            
-            # NOTE: Do NOT pre-populate netrom_ssid_map from NODES aliases here!
-            # NODES aliases include BBS (-2), RMS (-10), CHAT (-13) etc.
-            # These are APPLICATION SSIDs, not NODE SSIDs.
-            # ROUTES is the authoritative source for node SSIDs (see below).
             
             # Get ROUTES for path optimization (BPQ only)
             # ROUTES is AUTHORITATIVE for node SSIDs - direct neighbor entries show actual node SSID
@@ -5337,8 +5296,6 @@ class NodeCrawler:
             # queue, or the map. This node's own successful connection makes
             # it an anchor for judging everything it heard.
             self.confirmed_calls.add(base_callsign)
-            for _alias, _full in (own_aliases or {}).items():
-                self.confirmed_calls.add(_base_call(str(_full)))
             for _neighbor in (routes or {}):
                 self.structured_calls.add(_base_call(_neighbor))
             for _neighbor in set(all_neighbors):
@@ -5383,6 +5340,18 @@ class NodeCrawler:
                     # Within hop limit, will be queued for future exploration
                     unexplored_neighbors.append(full_neighbor)
             
+            # Save partial. Only once every port has answered: the merge replaces
+            # the whole list, so one port's would drop the others' neighbors.
+            partial_data.update({
+                'neighbors': all_neighbors,
+                'explored_neighbors': explored_neighbors,
+                'unexplored_neighbors': unexplored_neighbors,
+                'heard_on_ports': [(call, mheard_ports.get(call)) for call in all_neighbors],
+                'netrom_ssids': mheard_ssids,
+                'heard_via': heard_via,
+                'port_audit': port_audit,
+            })
+
             # Get INFO
             if check_deadline():
                 return
@@ -5410,7 +5379,53 @@ class NodeCrawler:
                 if self.verbose:
                     print("    Location: {} via {}".format(
                         resolved['grid'], resolved.get('location_source')))
+            if location.get('grid'):
+                partial_data.update({'location': location, 'gridsquare': location['grid'],
+                                     'location_source': location.get('source', 'info')})  # Save partial
             time.sleep(inter_cmd_delay)
+            
+            # Get NODES for alias mappings only (not for neighbor discovery)
+            # NODES shows routing table (all reachable nodes), not RF neighbors
+            # Last, because it is often the longest reply. N1QFY-15 hung up during
+            # it on 2027-01-01, before its heard lists and INFO had been asked for.
+            if check_deadline():
+                return
+            nodes_output = query('NODES', expect_content=':')
+            all_aliases, netrom_ssids_from_nodes, _ = self._parse_nodes_aliases(nodes_output)
+            # Discard neighbors_from_nodes - NODES is routing table, not neighbor list
+            time.sleep(inter_cmd_delay)
+            
+            # Separate this node's own aliases from other nodes' aliases
+            # Own aliases: entries where the callsign matches current node's base callsign
+            # Example: On WS1EC, own aliases are CCEMA:WS1EC-15, CCEBBS:WS1EC-2, etc.
+            own_aliases = {}
+            other_aliases = {}
+            for alias, full_call in all_aliases.items():
+                alias_base = full_call.split('-')[0]
+                if alias_base == base_callsign:
+                    own_aliases[alias] = full_call
+                else:
+                    other_aliases[alias] = full_call
+            
+            # Update global alias mappings from NODES (routing table)
+            # These are useful for routing to other nodes
+            # ONLY add aliases that match consensus SSID
+            for alias, full_call in other_aliases.items():
+                base_call = full_call.split('-')[0]
+                consensus_ssid = self.netrom_ssid_map.get(base_call)
+                
+                # Only add to call_to_alias if this alias matches consensus
+                if consensus_ssid and full_call == consensus_ssid:
+                    self._set_call_to_alias(base_call, alias, 'crawl_NODES')
+                
+                # Always add to alias_to_call for reverse lookups/documentation
+                if alias not in self.alias_to_call:
+                    self.alias_to_call[alias] = full_call
+            
+            # NOTE: Do NOT pre-populate netrom_ssid_map from NODES aliases here!
+            # NODES aliases include BBS (-2), RMS (-10), CHAT (-13) etc.
+            # These are APPLICATION SSIDs, not NODE SSIDs.
+            # ROUTES is the authoritative source for node SSIDs (see below).
             
             # Get available commands (? command)
             if check_deadline():
