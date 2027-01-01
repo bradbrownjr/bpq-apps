@@ -50,10 +50,10 @@ Network Resources:
 
 Author: Brad Brown, KC1JMH
 Date: January 2026
-Version: 1.15.4
+Version: 1.15.5
 """
 
-__version__ = '1.15.4'
+__version__ = '1.15.5'
 
 import sys
 import contextlib
@@ -1112,6 +1112,24 @@ JNOS_COMMANDS = {'PORTS': 'P', 'NODES': 'N', 'ROUTES': 'NR', 'MHEARD': 'J', 'INF
 HEARD_RE = re.compile(r'^(\w+(?:-\d+)?)\*?\s+(\d+):(\d+):(\d+):(\d+)(?:\s+via\s+(\S+))?', re.MULTILINE)
 
 
+# BPQ writes each line as call, DD:HH:MM:SS, then maybe a frequency, locator or
+# digipeaters (MHCMD in Cmd.c and FormatMH in CommonCode.c, G8BPQ LinBPQ).
+# _jnos_heard passes on the days of a JNOS node, which can be one digit.
+HEARD_LINE_RE = re.compile(r'\S+\s+\d+:\d\d:\d\d:\d\d(?!\S)')
+
+
+def _heard_damage(output):
+    """The first line of a BPQ heard list that lost text on the way, or None.
+
+    N1QFY-15's list came back as "KC1JM   00:08:1" on 2027-01-01, the stations
+    in between gone. Whole lines lost this way leave no trace.
+    """
+    for line in output.partition('Heard List')[2].splitlines()[1:]:
+        if line.strip() and not HEARD_LINE_RE.match(line):
+            return line.strip()
+    return None
+
+
 def _used_digis(via):
     """The digipeaters a frame had passed, "W1KRP-7,N1DP-7*,X" -> both."""
     if not via or '*' not in via:
@@ -1158,6 +1176,13 @@ class ReplyStream(object):
         """Whether the reply to a command is here. BPQ ends every line it sends."""
         reply = self.reply_to(command, sent_at)
         return reply is not None and (not self.is_bpq or reply.endswith('\n'))
+
+    def forget(self, command):
+        """Drop the replies to a command, so that asking again waits for a new one."""
+        for position, name, _ in reversed(self._replies()):
+            if name == command:
+                end = NODE_PROMPT_RE.search(self.text, NODE_PROMPT_RE.match(self.text, position).end())
+                self.text = self.text[:position] + (self.text[end.start():] if end else '')
 
     def reply_to(self, command, sent_at):
         """The reply to a command sent when text was sent_at long, or None.
@@ -2135,10 +2160,12 @@ class NodeCrawler:
             heard.append((self._normalize_callsign(match.group(1)),
                           days * 86400 + hours * 3600 + minutes * 60 + seconds,
                           _used_digis(match.group(6))))
-        self.heard_lists[(base, port)] = heard
         for call, age, _ in heard:
             at = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() - age))
             self.heard_at[call] = max(at, self.heard_at.get(call, ''))
+        if _heard_damage(output):
+            return None         # a station missing from it may have been lost on the way
+        self.heard_lists[(base, port)] = heard
         return heard
 
     def _last_contact(self, key):
@@ -5012,6 +5039,7 @@ class NodeCrawler:
             mheard_ssids = {}  # {base_callsign: 'CALLSIGN-SSID'} - from actual RF
             heard_via = {}  # {base: {call, port, digis}} - heard only through digipeaters
             heard_calls = {}  # {base: [every CALL-SSID heard direct]}
+            damaged_ports = []  # ports whose heard list came back damaged twice
             port_audit = []  # HF/IP ports in 'audit' mode: [{port, port_type, description, heard}]
             
             # Kantronics / X1J4 fallback: single-port devices don't have PORTS command
@@ -5138,6 +5166,17 @@ class NodeCrawler:
                 mheard_output = query('MHEARD {}'.format(port_num), expect_content='Heard')
                 self._note_heard(base_callsign, port_num, mheard_output)
                 time.sleep(inter_cmd_delay)
+                if kind == 'BPQ' and _heard_damage(mheard_output):
+                    colored_print("  Part of the port {} heard list was lost on the way ({!r}) - asking again".format(
+                        port_num, _heard_damage(mheard_output)), Colors.YELLOW)
+                    if check_deadline():
+                        return
+                    stream.forget('MHEARD {}'.format(port_num))
+                    mheard_output = query('MHEARD {}'.format(port_num), expect_content='Heard')
+                    self._note_heard(base_callsign, port_num, mheard_output)
+                    time.sleep(inter_cmd_delay)
+                    if _heard_damage(mheard_output):
+                        damaged_ports.append(port_num)
                 lines = mheard_output.split('\n')
 
                 if port_mode == 'audit':
@@ -5340,9 +5379,10 @@ class NodeCrawler:
                     # Within hop limit, will be queued for future exploration
                     unexplored_neighbors.append(full_neighbor)
             
-            # Save partial. Only once every port has answered: the merge replaces
-            # the whole list, so one port's would drop the others' neighbors.
-            partial_data.update({
+            # Save partial. Only once every port has answered in full: the merge
+            # replaces the whole list, so one port's would drop the others'
+            # neighbors, and a damaged one those it lost.
+            heard_fields = {
                 'neighbors': all_neighbors,
                 'explored_neighbors': explored_neighbors,
                 'unexplored_neighbors': unexplored_neighbors,
@@ -5350,7 +5390,9 @@ class NodeCrawler:
                 'netrom_ssids': mheard_ssids,
                 'heard_via': heard_via,
                 'port_audit': port_audit,
-            })
+            }
+            if not damaged_ports:
+                partial_data.update(heard_fields)
 
             # Get INFO
             if check_deadline():
@@ -5630,13 +5672,14 @@ class NodeCrawler:
                 link_key = (callsign, neighbor)
                 is_intermittent = link_key in self.intermittent_links
                 
-                self.connections.append({
-                    'from': callsign,
-                    'to': neighbor,
-                    'port': None,
-                    'quality': quality,
-                    'intermittent': is_intermittent  # Mark unreliable/failed connections
-                })
+                if not damaged_ports:       # or the saved links are kept
+                    self.connections.append({
+                        'from': callsign,
+                        'to': neighbor,
+                        'port': None,
+                        'quality': quality,
+                        'intermittent': is_intermittent  # Mark unreliable/failed connections
+                    })
                 
                 # Skip neighbor queuing in target-only mode (--callsign used)
                 # In this mode, we only crawl the specific target, not discover network
@@ -5736,6 +5779,18 @@ class NodeCrawler:
             
             # Mark as successfully visited after crawl completes
             self.visited.add(callsign)
+            finished = kind not in ('Mailbox', 'Gateway')       # no node to go on from
+            if damaged_ports:
+                # Everything else is good. The heard lists and links saved
+                # before are better than the ones with stations missing.
+                for field in list(heard_fields) + ['intermittent_neighbors']:
+                    self.nodes[callsign].pop(field, None)
+                self.nodes[callsign]['partial'] = True
+                reason = 'heard list damaged on port {}'.format(', '.join(map(str, damaged_ports)))
+                colored_print("  {}: {} - kept the one saved before, not counted as crawled".format(
+                    callsign, reason), Colors.YELLOW)
+                self._record_crawl_result(callsign, False, answered=True, reason=reason)
+                return
             # This callsign's own ROUTES table was just read and its connections
             # (if any) already appended above - see self.freshly_crawled's own
             # comment in __init__ for why this has to be tracked separately
@@ -5743,7 +5798,6 @@ class NodeCrawler:
             self.freshly_crawled.add(_base_call(callsign))
             self.crawled_records.add(callsign)
             self._record_crawl_result(callsign, True)
-            finished = kind not in ('Mailbox', 'Gateway')       # no node to go on from
 
         except SessionLost as lost:
             colored_print("  Lost {} during {} - not counted as crawled".format(callsign, lost), Colors.YELLOW)

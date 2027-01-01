@@ -193,6 +193,50 @@ class CrawlTest(NodemapTest):
         self.assertEqual(data['nodes']['KS1R-15']['neighbors'], ['N1QFY'])
         self.assertEqual(data['nodes']['KS1R-15']['own_aliases'], {'BURG': 'KS1R-15'})
 
+    # N1QFY-15's reply on 2027-01-01, with this node's name
+    DAMAGED = 'BURG:KS1R-15} Heard List for Port 1\r\nKC1JM   00:08:1 \r\nWD1O-2     00:12:24:19    \r\n'
+
+    def crawl_damaged(self, times):
+        """Crawl a node whose heard list is damaged the first `times` times."""
+        replies = [self.DAMAGED] * times
+        node = FakeNode(lambda command: replies.pop(0) if command == 'MHEARD 1' and replies else bpq(command))
+        return node, self.crawl('KS1R-15', node)
+
+    def test_damaged_heard_list_is_asked_for_again(self):
+        node, record = self.crawl_damaged(1)
+        self.assertEqual(node.sent, ['?', 'PORTS', 'ROUTES V', 'MHEARD 1', 'MHEARD 1', 'INFO', 'NODES'])
+        self.assertEqual((record['neighbors'], record['partial']), (['KC1JMH'], False))
+        self.assertIn('KS1R', self.crawler.freshly_crawled)
+        self.assertEqual([call for call, _, _ in self.crawler.heard_lists[('KS1R', 1)]], ['KC1JMH-15'])
+
+    def test_heard_list_damaged_twice_keeps_the_old_one(self):
+        node, record = self.crawl_damaged(2)
+        self.assertEqual(node.sent.count('MHEARD 1'), 2)
+        self.assertEqual(node.sent[-2:], ['INFO', 'NODES'])
+        self.assertNotIn('neighbors', record)
+        self.assertEqual(self.crawler.connections, [])
+        self.assertNotIn(('KS1R', 1), self.crawler.heard_lists)     # says nothing about who is silent
+        self.assertNotCrawled('KS1R', answered=True)
+        data = self.export({'nodes': {'KS1R-15': {'ports': [{'number': 1}], 'neighbors': ['KC1JMH', 'N1QFY'],
+                                                  'heard_on_ports': [['KC1JMH', 1], ['N1QFY', 1]]},
+                                      'N1QFY-15': {'ports': [{'number': 1}]}},
+                            'connections': [{'from': 'KS1R', 'to': 'N1QFY', 'quality': 200}]},
+                           {'KS1R-15': record})
+        saved = data['nodes']['KS1R-15']
+        self.assertEqual((saved['neighbors'], saved['partial']), (['KC1JMH', 'N1QFY'], True))
+        self.assertIn('BBS', saved['applications'])
+        self.assertEqual([(c['from'], c['to']) for c in data['connections']], [('KS1R', 'N1QFY')])
+
+    def test_what_counts_as_damage(self):
+        head = 'BURG:KS1R-15} Heard List for Port 1\r\n'
+        for line in ('KC1JMH-7   00:02:14:46    ', 'WW6Q-7     05:10:16:53  7.1028  ', 'CAL***     40:14:29:34    via N1DP-7*',
+                     'KX1zMA-15  00:13:25:19    ', 'KP3FT-4    145:04:27:31  7.1047  FN43',
+                     'WS1EC-15  0:00:00:00', ''):
+            self.assertIsNone(nodemap._heard_damage(head + line + '\r\n'), line)
+        for line in ('KC1JM   00:08:1 ', 'KC1JMH-7   00:02:14:', 'KC1JMH-7   00:02:14:46KS1R-15', '02:14:46'):
+            self.assertEqual(nodemap._heard_damage(head + line + '\r\n'), line.strip())
+        self.assertIsNone(nodemap._heard_damage(''))
+
     def test_silent_node_is_a_failure(self):
         self.assertIsNone(self.crawl('K1WJY-10', FakeNode(lambda command: '')))
         self.assertNotCrawled('K1WJY')
